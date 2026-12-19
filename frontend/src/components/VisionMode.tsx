@@ -130,7 +130,7 @@ export function VisionMode({
         const st = w.document.createElement('style');
         st.textContent = PIP_CSS;
         w.document.head.append(st);
-        w.document.title = 'Ultron vision';
+        w.document.title = 'REI vision';
         w.addEventListener('pagehide', () => {
           setPip(null);
           setFloat('none');
@@ -390,7 +390,7 @@ export function VisionMode({
         </div>
         <div className="jv-vis-bar">
           {float === 'none' ? (
-            <button onClick={() => void mini()} title="Float the camera over other apps while Ultron works">
+            <button onClick={() => void mini()} title="Float the camera over other apps while REI works">
               ⧉ Mini
             </button>
           ) : (
@@ -417,7 +417,7 @@ export function VisionMode({
           <div className="pip">
             <video ref={attach} autoPlay muted playsInline />
             <div className="pip-badge">
-              <span /> ULTRON · VISION
+              <span /> REI · VISION
             </div>
             <div className="pip-bar">
               <button onClick={full}>⤢ Back</button>

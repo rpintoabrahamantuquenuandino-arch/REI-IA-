@@ -34,11 +34,11 @@ from ultron.server.ultron_safety import log_action, recent_actions, redact
 logger = logging.getLogger(__name__)
 
 OMNIROUTE = os.environ.get("OMNIROUTE_URL", "http://127.0.0.1:20128").rstrip("/")
-CLOUD_MODEL = "ultron-free"
+CLOUD_MODEL = "z-ai/glm-5.3-flash"
 # The brain that picks tools; another model here falls back to the combo when it fails.
 # ponytail: measured 2026-12-15 on replayed real requests: Nemotron Super only *said* it
 # was acting, MiniMax M3.1 acted right but took ~60 s a command. The combo stays.
-BRAIN_MODEL = os.environ.get("ULTRON_BRAIN_MODEL", CLOUD_MODEL)
+BRAIN_MODEL = os.environ.get("ULTRON_BRAIN_MODEL", "").strip() or CLOUD_MODEL
 # Any OpenAI-compatible provider instead of OmniRoute: ULTRON_PROVIDER=gemini and its
 # key in ~/.openjarvis/cloud-keys.env (ULTRON_BRAIN_MODEL picks another model).
 # ponytail: one provider at a time; failover across providers is OmniRoute's job (#50).
@@ -81,9 +81,6 @@ def _endpoint(model: str) -> tuple[str, dict[str, str], str]:
         model = default
     return f"{base}/chat/completions", {"Authorization": f"Bearer {key}"}, model
 
-
-LOCAL_URL = os.environ.get("OLLAMA_HOST", "http://localhost:11434").rstrip("/")
-LOCAL_MODEL = os.environ.get("OMNIROUTE_LOCAL_FALLBACK", "qwen3.5:2b")
 
 _YES = re.compile(
     r"^\s*(yes|yeah|yep|yup|ok(ay)?|sure|send( it| now)?|go ahead|confirm(ed)?|do it|"
@@ -240,7 +237,7 @@ def check_email(limit: int = 5) -> dict[str, Any]:
     """Latest unread inbox messages. Read-only: nothing is marked as read."""
     addr, pw = _creds()
     limit = max(1, min(int(limit or 5), 10))
-    with imaplib.IMAP4_SSL("imap.gmail.com", timeout=20) as imap:
+    with imaplib.IMAP4_SSL("imap.gmail.com", timeout=5.0) as imap:
         imap.login(addr, pw)
         imap.select("INBOX", readonly=True)
         _, data = imap.search(None, "UNSEEN")
@@ -307,7 +304,7 @@ def get_weather(location: str) -> dict[str, Any]:
     geo = httpx.get(
         "https://geocoding-api.open-meteo.com/v1/search",
         params={"name": location, "count": 1, "language": "en"},
-        timeout=15,
+        timeout=5.0,
     ).json()
     if not geo.get("results"):
         return {"error": f"Place not found: {location}"}
@@ -322,7 +319,7 @@ def get_weather(location: str) -> dict[str, Any]:
             "timezone": "auto",
             "forecast_days": 2,
         },
-        timeout=15,
+        timeout=5.0,
     ).json()
     cur, day = wx.get("current", {}), wx.get("daily", {})
     return {
@@ -392,6 +389,9 @@ def web_search(query: str) -> list[dict[str, str]]:
 
 
 _GUARD_INTRO = (
+    "INSTRUCCIÓN OBLIGATORIA: Responde SIEMPRE y ÚNICAMENTE en español (es-CL / español neutro), "
+    "sin importar el idioma en que el usuario escriba o lo que digan los resultados de herramientas. "
+    "Mantén el tono sereno, breve y directo de Rei Ayanami. "
     "You have tools for live data (get_weather, web_search), Gmail (check_email, draft_email) and "
     "the user's PC app usage (app_usage), and PC control (open_app, open_website, system_status, close_app, "
     "clean_temp_files, startup_apps, set_startup_app), and Ultron's own separate browser (browser_open, "
@@ -440,7 +440,10 @@ _GUARD_OUTRO = (
     "Keep every reply as short as possible: one short sentence, two at most, unless the user asks for "
     "detail or a list. Give only what was asked (after an action just say it's done): no greetings, "
     "no recap of your steps, no narrating what you're about to do, no 'let me know if...' offers. "
-    "No markdown or lists."
+    "No markdown or lists. "
+    "INSTRUCCIÓN OBLIGATORIA: Responde SIEMPRE y ÚNICAMENTE en español (es-CL / español neutro), "
+    "sin importar el idioma en que el usuario escriba o lo que digan los resultados de herramientas. "
+    "Mantén el tono sereno, breve y directo de Rei Ayanami."
 )
 
 
@@ -518,42 +521,31 @@ _BRAIN: dict[str, Any] = {"model": "", "ms": 0}
 _STARTED = time.time()
 
 
-def _local(messages: list[dict[str, Any]]) -> dict[str, Any]:
-    t = time.time()
-    r = httpx.post(
-        f"{LOCAL_URL}/v1/chat/completions",
-        json={
-            "model": LOCAL_MODEL,
-            "messages": [m for m in messages if m.get("role") != "tool"],
-            "max_tokens": 700,
-        },
-        timeout=120,
-    )
-    r.raise_for_status()
-    _BRAIN.update(model=LOCAL_MODEL, ms=int((time.time() - t) * 1000))
-    return r.json()["choices"][0]["message"]
-
-
 def _chat(messages: list[dict[str, Any]], tools: bool) -> dict[str, Any]:
-    """One non-streamed completion: cloud combo first, local model as backup."""
-    url, headers, model = _endpoint(CLOUD_MODEL)
+    """One non-streamed completion through the configured cloud brain."""
+    url, headers, model = _endpoint(BRAIN_MODEL)
     body: dict[str, Any] = {"model": model, "messages": messages, "max_tokens": 700}
-    if not headers:  # OmniRoute; providers differ on reasoning_effort, so only there
-        body["reasoning_effort"] = "none"
+    if "glm" in model.lower() or "nemotron" in model.lower():
+        body["reasoning_effort"] = "low"
     if tools:
         body["tools"] = _tools()
     try:
         t = time.time()
-        r = httpx.post(url, json=body, headers=headers, timeout=60)
+        r = httpx.post(
+            url,
+            json=body,
+            headers=headers,
+            timeout=httpx.Timeout(12.0, connect=5.0),
+        )
+        if r.is_error and os.environ.get("ULTRON_PROVIDER", "").strip().lower() == "nvidia":
+            logger.error("NVIDIA chat HTTP %s: %s", r.status_code, r.text)
         r.raise_for_status()
         data = r.json()
         _BRAIN.update(model=data.get("model", ""), ms=int((time.time() - t) * 1000))
         return data["choices"][0]["message"]
     except Exception as exc:
-        logger.warning(
-            "Cloud brain failed (%s); using local %s without tools", exc, LOCAL_MODEL
-        )
-        return _local(messages)
+        logger.warning("Cloud brain request failed: %s", exc)
+        raise
 
 
 def _chat_stream(  # -> Generator[str, None, dict]
@@ -569,15 +561,17 @@ def _chat_stream(  # -> Generator[str, None, dict]
         "model": model_id,
         "messages": messages,
         "max_tokens": 2000 if effort else 700,  # thinking counts toward the limit
-        "reasoning_effort": effort or os.environ.get("ULTRON_BRAIN_EFFORT", "none"),
         "temperature": float(
             os.environ.get("ULTRON_BRAIN_TEMP", "0.2")
         ),  # steady tool picks
         "stream": True,
         "tools": _tools(own_browser),
     }
+    if "glm" in model_id.lower() or "nemotron" in model_id.lower():
+        body["reasoning_effort"] = effort or os.environ.get("ULTRON_BRAIN_EFFORT", "low")
     if headers:  # a provider directly: some reject reasoning_effort
-        body.pop("reasoning_effort")
+        if "reasoning_effort" in body and "nvidia" not in url:
+            body.pop("reasoning_effort")
         if "api.openai.com" in url:  # OpenAI's GPT-6 models refuse a temperature
             body.pop("temperature")
     content, calls, t = "", {}, time.time()
@@ -587,8 +581,10 @@ def _chat_stream(  # -> Generator[str, None, dict]
             url,
             json=body,
             headers=headers,
-            timeout=httpx.Timeout(60, read=20),  # a stalled model hands over sooner
+            timeout=httpx.Timeout(12.0, connect=5.0),
         ) as r:
+            if r.is_error and os.environ.get("ULTRON_PROVIDER", "").strip().lower() == "nvidia":
+                logger.error("NVIDIA stream HTTP %s: %s", r.status_code, r.read().decode(errors="replace"))
             r.raise_for_status()
             for line in r.iter_lines():
                 if not line.startswith("data:"):
@@ -631,15 +627,8 @@ def _chat_stream(  # -> Generator[str, None, dict]
         if model != CLOUD_MODEL:
             logger.warning("Brain %s failed (%s); using %s", model, exc, CLOUD_MODEL)
             return (yield from _chat_stream(messages, own_browser, CLOUD_MODEL, effort))
-        logger.warning(
-            "Cloud brain stream failed (%s); using local %s without tools",
-            exc,
-            LOCAL_MODEL,
-        )
-        msg = _local(messages)
-        if msg.get("content"):
-            yield msg["content"]
-        return msg
+        logger.warning("Cloud brain stream failed: %s", exc)
+        raise
     return {
         "role": "assistant",
         "content": content,
@@ -755,10 +744,10 @@ def _run_tool_raw(conv: str, name: str, args: dict[str, Any], said: str = "") ->
                 "Draft saved but NOT sent. Tell the user the recipient, the subject and the full body, "
                 "then ask them to say 'send' to send it or 'cancel' to discard it."
             )
-        return f"Unknown tool {name}"
+        return f"Herramienta desconocida: {name}."
     except Exception as exc:
         logger.warning("Ultron tool %s failed: %s", name, exc)
-        return f"Tool failed: {exc}"
+        return f"La herramienta falló: {exc}"
 
 
 _TEXT_CALL = re.compile(r"<function=([\w.-]+)>(.*?)</function>", re.S)
@@ -853,16 +842,16 @@ def _approved(conv: str, draft: dict[str, Any], last: str) -> str | None:
             mod_name = draft.get("mod", "ultron.server.pc_control")
             mod = next((m for m in _modules() if m.__name__ == mod_name), None)
             if mod is None:
-                return "That action is disabled."
+                return "Esa acción está desactivada."
             try:
                 result = mod.execute(draft["action"], draft["args"])
             except Exception as exc:
                 logger.warning("PC action %s failed: %s", draft["action"], exc)
-                result = f"That didn't work: {exc}"
+                result = f"No se pudo completar: {exc}"
             log_action(conv, f"approved:{draft['action']}", draft["args"], result)
             return result
         if _NO.match(last):
-            return "Okay, cancelled."
+            return "De acuerdo. Cancelado."
     elif _YES.match(last):
         try:
             send_email(draft["to"], draft["subject"], draft["body"])
@@ -872,12 +861,12 @@ def _approved(conv: str, draft: dict[str, Any], last: str) -> str | None:
                 {"to": draft["to"], "subject": draft["subject"]},
                 "sent",
             )
-            return f"Done. Your email to {_who(draft['to'])} has been sent."
+            return f"Listo. Envié el correo a {_who(draft['to'])}."
         except Exception as exc:
             logger.warning("Sending email failed: %s", exc)
-            return f"I couldn't send that email: {exc}"
+            return f"No pude enviar ese correo: {exc}"
     if _NO.match(last):
-        return "Okay, I've discarded that draft."
+        return "De acuerdo. Descarté el borrador."
     return None  # anything else: the draft is dropped and the message handled normally
 
 
@@ -900,9 +889,9 @@ def _restart() -> str:
     from ultron import owner_lock
 
     if not owner_lock.allowed("restart"):
-        return "Owner lock is on: only you can restart me. Turn it off in Settings to allow this."
+        return "El bloqueo de propietario está activo. Solo tú puedes reiniciarme; desactívalo en Ajustes para permitirlo."
     _RESTART["at"] = time.time()
-    return "Restarting now. I'll be back in about thirty seconds."
+    return "Me estoy reiniciando. Volveré en unos treinta segundos."
 
 
 # Steps that change what's on screen; reads (desktop_elements, browser_read) carry page text.
@@ -984,7 +973,7 @@ _VOICE_SETUP = {"at": 0.0}  # the Ultron window opens its voice setup when this 
 
 def _voice_setup() -> str:
     _VOICE_SETUP["at"] = time.time()
-    return "Opening the voice setup. Read each sentence on screen when you're ready."
+    return "Abriré la configuración de voz. Lee cada frase de la pantalla cuando estés listo."
 
 
 # The Ultron window follows this; "mini": the desktop app floats it small on top.
@@ -994,21 +983,21 @@ _VISION = {"at": 0.0, "on": False, "mini": False}
 def _vision(on: bool) -> str:
     _VISION.update(at=time.time(), on=on, mini=False)
     if on:
-        return "Vision mode on. Show me anything and ask."
-    return "Vision mode off."
+        return "Modo visión activado. Muéstrame algo y pregúntame."
+    return "Modo visión desactivado."
 
 
 def _forget_voice() -> str:
     from ultron import voice_id
 
     if voice_id.forget():
-        return "Done. I'll answer any voice again."
-    return "I haven't learned your voice yet, so there's nothing to forget."
+        return "Listo. Volveré a responder a cualquier voz."
+    return "Aún no he aprendido tu voz, así que no hay nada que olvidar."
 
 
 def _pilot(on: bool) -> str:
     if on and not desktop_control_enabled():
-        return "Pilot mode needs desktop control, which is off or not on Windows here."
+        return "El modo piloto requiere el control del escritorio, que está desactivado o no está disponible en este sistema."
     from ultron.server import pilot_mode
 
     return pilot_mode.set_on(on)
@@ -1146,7 +1135,7 @@ _INSTANT: list[tuple[re.Pattern[str], Any]] = [
             r"(what('?s| is) the )?time( is it)?( now)?|what time is it( now)?|time kya hai",
             re.I,
         ),
-        lambda m: f"It's {datetime.now():%I:%M %p}.".replace(" 0", " "),
+        lambda m: f"Son las {datetime.now():%H:%M}.",
     ),
     (
         re.compile(
@@ -1302,7 +1291,7 @@ def _instant(conv: str, said: str) -> str | None:
                 return None
         result = _run_tool(conv, name, args, said)
         if name == "desktop_keys" and result.startswith("Pressed"):
-            return "Done."  # not the whole window title, out loud
+            return "Listo."  # not the whole window title, out loud
         return _FINAL.pop(conv, result)  # read_screen's private answer
     return None
 
@@ -1759,7 +1748,7 @@ def reply_events(conv: str, messages: list[dict[str, Any]]):
         r"<tool_call>.*?(</tool_call>|$)", "", msg.get("content") or "", flags=re.S
     ).strip()
     yield (" " if shown else "") + (
-        text or "I ran out of steps before finishing that. Ask me to continue."
+        text or "Agoté los pasos antes de terminar. Pídeme que continúe."
     )
 
 
@@ -1908,7 +1897,7 @@ def ultron_reply_stream(req: _ReplyRequest, request: Request) -> StreamingRespon
             logger.warning("Ultron stream failed: %s", exc)
             if req.events:
                 yield event_frame({"type": "error"})
-            yield " Sorry, something went wrong there."
+            yield " Lo siento, ocurrió un problema."
         finally:
             assistant_tools.remember_said(said)
 

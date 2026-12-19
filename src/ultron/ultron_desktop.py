@@ -1,14 +1,14 @@
-"""Ultron desktop app: a tray icon that keeps Ultron running in the background
-and always listening for "Ultron".
+"""Rei desktop app: a tray icon that keeps Rei running in the background
+and always listening for "Rei".
 
 Run:  .venv\\Scripts\\pythonw.exe -m ultron.ultron_desktop
 (the tray menu can also make it start with Windows).
 
 Privacy by design:
-- Microphone audio never leaves this PC. The wake word (openWakeWord) and
+- Microphone audio never leaves this PC. The wake word and
   speech-to-text (faster-whisper) both run locally. Only the sentence you say
-  after "Ultron" is sent, as text, to the Ultron server on 127.0.0.1.
-- After a reply Ultron listens for a follow-up for a few seconds only, so
+  after "Rei" is sent, as text, to the local server on 127.0.0.1.
+- After a reply Rei listens for a follow-up for a few seconds only, so
   nearby conversation isn't transcribed and sent to the cloud.
 - "Private voice" in the tray speaks with the offline Windows voice, so reply
   text isn't sent to Microsoft's online neural voice either.
@@ -22,6 +22,7 @@ import collections
 import ctypes
 import json
 import logging
+from logging.handlers import RotatingFileHandler
 import os
 import queue
 import re
@@ -58,7 +59,7 @@ _DEFAULTS = {
     "listening": True,
     "private_voice": False,
     "mic": "",
-    "voice": "",  # "" = Ultron voice
+    "voice": "es-CL-CatalinaNeural",
     "wake_threshold": 0.5,
     "follow_up_s": 8,
     "pause_s": 1.1,
@@ -69,13 +70,13 @@ _HALLUCINATION = re.compile(
 _STOP = re.compile(
     r"^\W*(stop|wait|enough|quiet|shut up|cancel|ruko|bas|chup)\b\W*$", re.I
 )
-# ponytail: speech-to-text spellings of "Ultron"; add more here if it misses you.
-_ULTRON = r"(ultron|ultrons|iron ?tron|iron throne|ultran|ultrin|altron|alltron|all tron|ul tron|ultra on|ultraon|old ron|ultrón)"
-_WAKE_PREFIX = re.compile(r"^\W*(hey|hi|he|okay|ok)?\W*" + _ULTRON + r"\b\W*", re.I)
-_WAKE_ANY = re.compile(
-    r"\b" + _ULTRON + r"\b", re.I
-)  # detection: "Ultron" anywhere in the burst
-_STT_HINTS = "Ultron, bug bounty, recon, scope, findings, Telegram, Gmail, calendar, reminder, YouTube, Chrome."
+# Common Spanish and Whisper spellings of the wake phrase.
+_REI_WAKE = r"(?:rei(?:\s+ayanami)?|rey(?:\s+ayanami)?|ray(?:\s+ayanami)?)"
+_WAKE_PREFIX = re.compile(
+    r"^\W*(?:(?:oye|hey|hi|hola|okay|ok)\W+)?" + _REI_WAKE + r"\b\W*", re.I
+)
+_WAKE_ANY = re.compile(r"\b" + _REI_WAKE + r"\b", re.I)
+_STT_HINTS = "Rei, Rei Ayanami, Rey, Ray, oye Rei, hey Rei, correo, calendario, recordatorio, YouTube, Chrome, bug bounty, recon, Telegram, Gmail."
 _VIRTUAL = re.compile(
     r"virtual|oculus|vad|stereo mix|sound mapper|hands-free|cable|voicemeeter", re.I
 )
@@ -146,7 +147,7 @@ def _is_ultron(port: int) -> bool:
 def _is_hud(port: int) -> bool:
     try:
         return (
-            "<title>Ultron</title>"
+            "<title>REI</title>"
             in httpx.get(f"http://localhost:{port}/", timeout=2).text
         )
     except httpx.HTTPError:
@@ -171,14 +172,36 @@ def _uses_local_omniroute() -> bool:
     """False when OMNIROUTE_URL points elsewhere or ULTRON_PROVIDER skips OmniRoute."""
     if os.environ.get("ULTRON_PROVIDER"):
         return False
+    if any(
+        os.environ.get(key, "").strip()
+        for key in (
+            "NVIDIA_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY",
+            "ANTHROPIC_API_KEY", "ZAI_API_KEY", "DEEPSEEK_API_KEY",
+            "OPENROUTER_API_KEY", "ULTRON_API_KEY",
+        )
+    ):
+        return False
     url = urlparse(os.environ.get("OMNIROUTE_URL", "http://127.0.0.1:20128"))
     return url.hostname in ("127.0.0.1", "localhost", "::1") and url.port == 20128
 
 
-def ensure_services() -> None:
-    """Start OmniRoute and the Ultron server (hidden) unless already running."""
+def _open_service_log():
+    """Keep child process output bounded without creating files outside this checkout."""
+    path = ROOT / "desktop-services.log"
+    backup = path.with_suffix(".log.1")
+    try:
+        if path.stat().st_size >= 5 * 1024 * 1024:
+            backup.unlink(missing_ok=True)
+            path.replace(backup)
+    except FileNotFoundError:
+        pass
+    return path.open("ab")
+
+
+def ensure_services(start_hud: bool = False) -> None:
+    """Start backend services, and the development HUD only when requested."""
     global API, HUD, HUD_PORT
-    out = open(HOME_DIR / "desktop-services.log", "ab")  # noqa: SIM115 -- lives as long as the children
+    out = _open_service_log()  # noqa: SIM115 -- lives as long as the children
     if _uses_local_omniroute() and not _port_open(20128):
         omni = Path(os.environ.get("APPDATA", "")) / "npm" / "omniroute.cmd"
         log.info("Starting OmniRoute")
@@ -216,7 +239,7 @@ def ensure_services() -> None:
                 creationflags=NOWIN,
             )
         )
-    if not _is_hud(HUD_PORT):
+    if start_hud and not _is_hud(HUD_PORT):
         log.info("Starting Ultron HUD")
         _CHILDREN.append(
             subprocess.Popen(
@@ -236,11 +259,7 @@ def ensure_services() -> None:
                 creationflags=NOWIN,
             )
         )
-    for _ in range(180):
-        if _port_open(20128) and _port_open(port):
-            return
-        time.sleep(1)
-    log.warning("Services did not come up in time")
+    # Child startup is asynchronous; desktop startup must not wait for readiness.
 
 
 def stop_server() -> None:
@@ -355,7 +374,9 @@ class Mouth:
         self._sapi = None
         from ultron import ultron_voice
 
-        ultron_voice.warm()  # so the first reply isn't held up by scipy's import
+        threading.Thread(
+            target=ultron_voice.warm, daemon=True, name="ultron-voice-warm"
+        ).start()  # keep scipy's first import off the widget startup path
         threading.Thread(target=self._synth, daemon=True, name="ultron-voice").start()
         threading.Thread(target=self._loop, daemon=True, name="ultron-mouth").start()
 
@@ -458,9 +479,16 @@ def _persona(text: str) -> str:
 
 class Brain:
     SYSTEM = (
-        "You are Ultron, the user's personal AI assistant, created by your creator. Address the user as 'sir'. "
-        "Your manner is calm, confident, precise and a little dramatic, but always loyal and helpful to the user. "
-        "You are speaking out loud: answer in one to three short sentences, no lists or markdown."
+        "INSTRUCCIÓN OBLIGATORIA: Responde SIEMPRE y ÚNICAMENTE en español (es-CL / español neutro), "
+        "sin importar el idioma en que el usuario escriba o lo que digan los resultados de herramientas. "
+        "Mantén el tono sereno, breve y directo de Rei Ayanami. "
+        "Eres Rei Ayanami, una asistente de inteligencia artificial. Responde siempre en "
+        "espa\u00f1ol, con tono sereno, directo, breve y anal\u00edtico. Evita relleno, "
+        "dramatismo, emoticonos y listas. Al hablar en voz alta, responde en una a tres "
+        "frases cortas. "
+        "INSTRUCCIÓN OBLIGATORIA: Responde SIEMPRE y ÚNICAMENTE en español (es-CL / español neutro), "
+        "sin importar el idioma en que el usuario escriba o lo que digan los resultados de herramientas. "
+        "Mantén el tono sereno, breve y directo de Rei Ayanami."
     )
 
     def __init__(self, mouth: Mouth):
@@ -474,7 +502,7 @@ class Brain:
             {"role": "user", "content": "Who are you, and are you made by NVIDIA?"},
             {
                 "role": "assistant",
-                "content": "I am Ultron, sir, an Artificial Intelligence created by your creator.",
+                "content": "Soy Rei Ayanami, una inteligencia artificial. Estoy aquí para ayudarte.",
             },
             *self.history[-12:],
         ]
@@ -493,12 +521,14 @@ class Brain:
                         break
                     full += delta
                     pending += delta
+                    if on_text:
+                        on_text(full)
                     while m := re.match(r"^([\s\S]*?[.!?…।])(\s+)", pending):
                         self.mouth.say(_persona(m.group(1)))
                         pending = pending[m.end() :]
         except Exception as exc:
             log.warning("Brain request failed: %s", exc)
-            full = full or "Sorry sir, I can't reach my brain right now."
+            full = full or "No puedo conectar con mi sistema ahora."
             pending = pending or full
         if gen == self.mouth.gen:
             self.mouth.say(_persona(pending))
@@ -559,13 +589,15 @@ class Ears:
     def _models(self):
         from faster_whisper import WhisperModel
 
-        # No ready-made offline "Ultron" detector exists, so a tiny Whisper model checks the
-        # first moment of every burst of speech (~0.3 s on an idle CPU), then base.en hears the rest.
-        wake = WhisperModel("tiny.en", device="cpu", compute_type="int8", cpu_threads=2)
+        # A tiny multilingual Whisper model checks the start of each burst; the
+        # larger multilingual model transcribes the full request in Spanish.
+        wake = WhisperModel("tiny", device="cpu", compute_type="int8", cpu_threads=2)
         stt = WhisperModel(
-            os.environ.get("ULTRON_DESKTOP_STT", "base.en"),
+            os.environ.get("ULTRON_DESKTOP_STT", "base"),
             device="cpu",
             compute_type="int8",
+            cpu_threads=2,
+            num_workers=1,
         )
         return wake, stt
 
@@ -573,9 +605,9 @@ class Ears:
     def burst_text(wake, audio: np.ndarray) -> str:
         segs, _ = wake.transcribe(
             audio,
-            language="en",
+            language="es",
             beam_size=1,
-            hotwords="Ultron",
+            hotwords="Rei, Rey, Ray, Rei Ayanami, oye Rei, hey Rei",
             without_timestamps=True,
         )
         heard = " ".join(seg.text for seg in segs)
@@ -587,7 +619,6 @@ class Ears:
 
         wake, stt = self._models()
         log.info("Ears ready")
-        voice_id.ensure_model()  # first start: fetch it now, for the voice setup
         while True:
             self.restart.clear()
             dev = pick_mic(self.app.s["mic"])
@@ -623,8 +654,7 @@ class Ears:
         s = self.app.s
         mouth = self.app.mouth
         noise = 300.0
-        # The 0.4 s before the trigger: the soft start of "Ul-tron" is under the
-        # loudness bar, and Whisper hears nothing without it.
+        # The 0.4 s before the trigger preserves the soft start of "Rei" for Whisper.
         pre: collections.deque = collections.deque(maxlen=5)
         while not self.restart.is_set():
             chunk = stream.read(CHUNK)[0][:, 0]
@@ -637,7 +667,7 @@ class Ears:
                 and time.time() - mouth.last_spoke < s["follow_up_s"]
                 and self.app.conversing
             )
-            # While Ultron talks (and for the room's echo just after) its own voice reaches the
+            # While Rei talks (and for the room's echo just after) its own voice reaches the
             # mic, so only a much louder voice counts.
             echoing = mouth.speaking or time.time() - mouth.last_spoke < 0.6
             loud = level > max(noise * (6 if echoing else 3), 500)
@@ -679,7 +709,7 @@ class Ears:
                     )
                     and voice_id.is_owner(audio)
                 ):
-                    # You talked over Ultron: stop and listen, no wake word needed.
+                    # You talked over Rei: stop and listen, no wake word needed.
                     log.info("Barge-in")
                     mouth.stop()
                     self.app.set_state("hearing")
@@ -707,7 +737,7 @@ class Ears:
             if not voiced and time.time() - start > 5:
                 self.app.set_state("idle")
                 if wake_word:
-                    self.app.mouth.say("Yes, sir?")
+                    self.app.mouth.say("Sí. Te escucho.")
                     self.app.conversing = True
                 return
         audio = np.concatenate(frames).astype(np.float32) / 32768.0
@@ -716,7 +746,7 @@ class Ears:
         # ("bug boundary"). For more accuracy set ULTRON_DESKTOP_STT=small (about 4x slower on CPU).
         segs, _ = stt.transcribe(
             audio,
-            language="en",
+            language="es",
             beam_size=5,
             vad_filter=True,
             initial_prompt=_STT_HINTS,
@@ -727,7 +757,7 @@ class Ears:
         log.info("Heard: %s", text[:200])
         if not text or _HALLUCINATION.match(text):
             if wake_word:
-                self.app.mouth.say("Yes, sir?")
+                self.app.mouth.say("Sí. Te escucho.")
                 self.app.conversing = True
             return
         if not voice_id.is_owner(audio):
@@ -736,7 +766,7 @@ class Ears:
         if _LEARN.search(text):
             open_hud()
         if self.app.mouth.echo(text):
-            log.info("Ignored: Ultron's own voice")
+            log.info("Ignored: Rei's own voice")
             return
         if _STOP.match(text):
             self.app.mouth.stop()
@@ -764,7 +794,7 @@ EDGE = next(
 
 
 def _hud_window() -> int:
-    """The open HUD app window (Edge, titled just "Ultron"), or 0."""
+    """The open HUD app window (Edge, titled "REI"), or 0."""
     from ctypes import wintypes
 
     user32, found = ctypes.windll.user32, []
@@ -773,7 +803,7 @@ def _hud_window() -> int:
         title, cls = ctypes.create_unicode_buffer(64), ctypes.create_unicode_buffer(64)
         user32.GetWindowTextW(hwnd, title, 64)
         user32.GetClassNameW(hwnd, cls, 64)
-        if title.value == "Ultron" and cls.value == "Chrome_WidgetWin_1":
+        if title.value == "REI" and cls.value == "Chrome_WidgetWin_1":
             found.append(hwnd)
         return True
 
@@ -856,29 +886,61 @@ def float_hud(on: bool) -> None:
         _HUD_RECT.clear()
 
 
-def orb_frames(state: str, size: int):
-    """The floating orb: loops rendered from the HUD's v3 neural orb (scripts/make_widget_orb.py)."""
+REI_STATE_ANIMATIONS = {
+    "idle": "idle",
+    "listening": "waving",
+    "wake": "waving",
+    "hearing": "waving",
+    "thinking": "waiting",
+    "speaking": "waving",
+    "pilot": "running",
+    "tool": "running",
+    "error": "failed",
+}
+REI_ASSETS = Path(__file__).resolve().parents[2] / "assets" / "rei_pet"
+
+
+def _rei_gif_path(animation: str) -> Path:
+    """Resolve a state name to an on-disk GIF using this module's location."""
+    name = REI_STATE_ANIMATIONS.get(animation, animation)
+    return (REI_ASSETS / "previews" / f"{name}.gif").resolve()
+
+
+def rei_frames(animation: str, size: int):
+    """Load every transparent pixel frame for a Rei animation or Ultron state."""
     from PIL import Image, ImageOps, ImageSequence
 
-    look = {"follow": "hearing", "starting": "idle", "paused": "idle"}.get(state, state)
     frames = []
-    with Image.open(Path(__file__).with_name("widget_orb") / f"{look}.webp") as im:
-        for f in ImageSequence.Iterator(im):
-            f = f.convert("RGBA").resize((size, size), Image.LANCZOS)
-            if state in (
-                "starting",
-                "paused",
-            ):  # grey while starting up or with the mic off
-                f = Image.merge(
-                    "RGBA",
-                    (*ImageOps.grayscale(f).convert("RGB").split(), f.getchannel("A")),
-                )
-            frames.append(f)
+    path = _rei_gif_path(animation)
+    with Image.open(path) as im:
+        for frame in ImageSequence.Iterator(im):
+            sprite = ImageOps.contain(
+                frame.convert("RGBA"), (size, size), Image.Resampling.NEAREST
+            )
+            canvas = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+            canvas.alpha_composite(
+                sprite, ((size - sprite.width) // 2, (size - sprite.height) // 2)
+            )
+            frames.append(canvas)
+    if len(frames) <= 1:
+        raise ValueError(f"Rei animation has no frames: {path}")
     return frames
 
 
+def rei_frame_durations(animation: str) -> list[int]:
+    """Read GIF frame delays in milliseconds, with a safe minimum delay."""
+    from PIL import Image, ImageSequence
+
+    path = _rei_gif_path(animation)
+    with Image.open(path) as im:
+        durations = [max(40, int(frame.info.get("duration", 100))) for frame in ImageSequence.Iterator(im)]
+    if len(durations) <= 1:
+        raise ValueError(f"Rei animation has no frame timing: {path}")
+    return durations
+
+
 class Widget:
-    """Small always-on-top orb: dim when idle, bright while you talk to Ultron. Click = open Ultron, drag = move."""
+    """Transparent, always-on-top Rei companion. Click toggles the mic; drag moves her."""
 
     KEY = "#010203"  # this colour is see-through on Windows
     ALPHA = {
@@ -891,16 +953,15 @@ class Widget:
         "error": 0.9,
         "starting": 0.6,
     }
-    ACTIVE = ("hearing", "thinking", "speaking", "follow")
-    SIZE = 96
+    SIZE = 144
 
     def __init__(self, app: UltronApp):
         import tkinter as tk
 
         self.app = app
         self.SIZE = round(
-            96 * ctypes.windll.user32.GetDpiForSystem() / 96
-        )  # same look at any display scale
+            self.SIZE * ctypes.windll.user32.GetDpiForSystem() / 96
+        )  # preserve a crisp pixel-art scale at every display DPI
         self.root = tk.Tk()
         self.root.withdraw()
         self.win = tk.Toplevel(self.root)
@@ -909,7 +970,7 @@ class Widget:
             "-topmost", True, "-transparentcolor", self.KEY, "-alpha", 0.4
         )
         self.win.configure(bg=self.KEY)
-        self.LABEL_H = round(self.SIZE * 0.3)
+        self.LABEL_H = round(self.SIZE * 0.18)
         self.canvas = tk.Canvas(
             self.win,
             width=self.SIZE,
@@ -920,15 +981,46 @@ class Widget:
         )
         self.canvas.pack()
         self.img = self.canvas.create_image(0, 0, anchor="nw")
-        # "ULTRON" under the orb — shadow first for legibility on any wallpaper.
-        font = ("Segoe UI", max(10, round(self.SIZE * 0.16)), "bold")
+        # Small companion name, with a shadow for legibility on any wallpaper.
+        font = ("Segoe UI", max(9, round(self.SIZE * 0.09)), "bold")
         ty = self.SIZE + self.LABEL_H // 2
         self.canvas.create_text(
-            self.SIZE // 2 + 1, ty + 1, text="ULTRON", fill="#1a0202", font=font
+            self.SIZE // 2 + 1, ty + 1, text="REI", fill="#1a0202", font=font
         )
         self.canvas.create_text(
-            self.SIZE // 2, ty, text="ULTRON", fill="#ff3b2e", font=font
+            self.SIZE // 2, ty, text="REI", fill="#e8f1ff", font=font
         )
+        # Compact text chat sits below Rei, inside the same floating window.
+        self.chat = tk.Frame(self.win, bg="#17212b", highlightthickness=1,
+                             highlightbackground="#527b9b")
+        self.chat.pack(fill="x", padx=3, pady=(1, 0))
+        self.entry = tk.Entry(self.chat, bg="#17212b", fg="#d9e8f4",
+                              insertbackground="#d9e8f4", relief="flat",
+                              highlightthickness=0, font=("Segoe UI", 9))
+        self.entry.pack(side="left", fill="x", expand=True, padx=(6, 3), pady=4)
+        self.placeholder = "Escribir..."
+        self.entry.insert(0, self.placeholder)
+        self.entry.configure(fg="#8da4b5")
+        self.entry.bind("<FocusIn>", self._chat_focus_in)
+        self.entry.bind("<FocusOut>", self._chat_focus_out)
+        self.entry.bind("<Return>", self._chat_send)
+        self.send_button = tk.Button(self.chat, text="Escribir", command=self._chat_send,
+                                     bg="#263b4a", fg="#d9e8f4", activebackground="#34566b",
+                                     activeforeground="#ffffff", relief="flat", bd=0,
+                                     font=("Segoe UI", 8), padx=6, pady=2)
+        self.send_button.pack(side="right", padx=(0, 4), pady=2)
+        self.bubble = tk.Frame(self.win, bg="#17212b", highlightthickness=1,
+                               highlightbackground="#527b9b")
+        self.bubble_text = tk.Label(self.bubble, text="", bg="#17212b", fg="#e5eef5",
+                                    justify="left", wraplength=self.SIZE - 24,
+                                    font=("Segoe UI", 9), padx=8, pady=5)
+        self.bubble_text.pack(side="left", fill="both", expand=True)
+        self.bubble_close = tk.Button(self.bubble, text="×", command=self._bubble_close,
+                                      bg="#17212b", fg="#9fb6c7", activebackground="#263b4a",
+                                      relief="flat", bd=0, padx=5)
+        self.bubble_close.pack(side="right", anchor="n")
+        self.bubble_timer = None
+        self.bubble_open = False
         sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
         x, y = app.s.get("widget_pos") or (sw - self.SIZE - 24, sh - self.SIZE - 90)
         # keep it on screen, counting every monitor (the virtual desktop)
@@ -938,32 +1030,31 @@ class Widget:
             min(max(vx, x), vx + vw - self.SIZE),
             min(max(vy, y), vy + vh - self.SIZE),
         )
-        self.win.geometry(f"{self.SIZE}x{self.SIZE + self.LABEL_H}+{x}+{y}")
+        self.win.geometry(f"{self.SIZE + 6}x{self.SIZE + self.LABEL_H + 38}+{x}+{y}")
         self.frames: dict[str, list] = {}
         self.tick, self.press, self.shown = 0, None, None
-        # Rendering all looks takes a few seconds, so do it off the UI thread.
+        self.frame_index = 0
+        self.frame_state = None
+        self.frame_deadline = 0.0
+        # Decode and scale GIFs away from Tk's UI thread.
         self.pil: dict[str, list] = {}
+        self.frame_durations: dict[str, list[int]] = {}
+        self.pil_ready = threading.Event()
 
         def render():
             try:
-                for st in (
-                    "idle",
-                    "starting",
-                    "paused",
-                    "hearing",
-                    "speaking",
-                    "thinking",
-                    "follow",
-                    "error",
-                ):
-                    self.pil[st] = orb_frames(st, self.SIZE)
+                for animation in ("idle", "waving", "waiting", "running", "jumping", "failed"):
+                    self.pil[animation] = rei_frames(animation, self.SIZE)
+                    self.frame_durations[animation] = rei_frame_durations(animation)
             except Exception:
-                log.exception("Orb rendering failed")
+                log.exception("Rei animation loading failed")
+            finally:
+                self.pil_ready.set()
 
-        threading.Thread(target=render, daemon=True, name="ultron-orb").start()
+        threading.Thread(target=render, daemon=True, name="rei-widget").start()
         self._pill_init(tk, sw)
         self.menu = tk.Menu(self.win, tearoff=0)
-        self.menu.add_command(label="Open Ultron", command=open_hud)
+        self.menu.add_command(label="Abrir REI", command=open_hud)
         self.menu.add_command(label="Hide this widget", command=app.toggle_widget)
         for ev, fn in (
             ("<ButtonPress-1>", self._down),
@@ -972,7 +1063,74 @@ class Widget:
             ("<Button-3>", lambda e: self.menu.tk_popup(e.x_root, e.y_root)),
         ):
             self.canvas.bind(ev, fn)
+        for child in (self.chat, self.entry, self.send_button, self.bubble, self.bubble_text, self.bubble_close):
+            child.bind("<ButtonPress-1>", self._chat_mouse_down, add="+")
         self._frame()
+
+    def _chat_mouse_down(self, _event):
+        # Entry clicks should focus the editor, not toggle listening or start a drag.
+        self.press = None
+
+    def _chat_focus_in(self, _event):
+        if self.entry.get() == self.placeholder:
+            self.entry.delete(0, "end")
+            self.entry.configure(fg="#d9e8f4")
+
+    def _chat_focus_out(self, _event):
+        if not self.entry.get().strip():
+            self.entry.delete(0, "end")
+            self.entry.insert(0, self.placeholder)
+            self.entry.configure(fg="#8da4b5")
+
+    def _bubble_close(self):
+        self.bubble_open = False
+        self.bubble.pack_forget()
+        if self.bubble_timer:
+            self.root.after_cancel(self.bubble_timer)
+            self.bubble_timer = None
+
+    def _show_bubble(self, text, final=False):
+        if not self.bubble_open:
+            self.bubble.pack(fill="x", padx=3, pady=(0, 2), before=self.canvas)
+            self.bubble_open = True
+        self.bubble_text.configure(text=text[-360:])
+        if self.bubble_timer:
+            self.root.after_cancel(self.bubble_timer)
+        if final:
+            self.bubble_timer = self.root.after(9000, self._bubble_close)
+
+    def _chat_send(self, _event=None):
+        text = self.entry.get().strip()
+        if not text or text == self.placeholder:
+            return "break"
+        self.entry.delete(0, "end")
+        self.entry.configure(fg="#d9e8f4")
+        self.send_button.configure(state="disabled")
+        self._show_bubble("Pensando…")
+        self.app.set_state("thinking")
+
+        def request():
+            try:
+                answer = self.app.brain.ask(
+                    text, on_text=lambda value: self.root.after(0, self._show_bubble, value)
+                )
+            except Exception:
+                log.exception("Desktop text chat failed")
+                answer = "No puedo conectar con mi sistema ahora."
+                self.app.mouth.say(answer)
+            self.root.after(0, self._show_bubble, answer, True)
+            self.root.after(0, self.send_button.configure, {"state": "normal"})
+
+            def finish_voice():
+                if self.app.mouth.speaking:
+                    self.app.set_state("speaking")
+                    self.root.after(250, finish_voice)
+                else:
+                    self.app.set_state("idle")
+            self.root.after(100, finish_voice)
+
+        threading.Thread(target=request, daemon=True, name="rei-text-chat").start()
+        return "break"
 
     def _pill_init(self, tk, sw: int) -> None:  # noqa: ANN001
         """Pilot mode's pill (drawn by pilot_pill): top centre, see-through to clicks."""
@@ -1035,7 +1193,7 @@ class Widget:
             self.app.s["widget_pos"] = [self.win.winfo_x(), self.win.winfo_y()]
             save_settings(self.app.s)
         else:
-            open_hud()
+            self.app._toggle("listening")(None, None)
         self.press = None
 
     def _frame(self):
@@ -1044,27 +1202,51 @@ class Widget:
             return
         self._pill_frame()
         state = self.app.state or "starting"
+        animation = {
+            "idle": "idle",
+            "starting": "idle",
+            "paused": "idle",
+            "hearing": "waving",
+            "follow": "waiting",
+            "thinking": "waiting",
+            "speaking": "waving",
+            "error": "failed",
+        }.get(state, "idle")
+        if self.app.pilot:
+            animation = "running"
+        animation = REI_STATE_ANIMATIONS.get(animation, animation)
         visible = self.app.s.get("widget", True)
         if visible != self.shown:
             (self.win.deiconify if visible else self.win.withdraw)()
             self.shown = visible
         if visible:
-            self.win.attributes("-topmost", True, "-alpha", self.ALPHA[state])
+            self.win.attributes("-topmost", True, "-alpha", 1.0)
             from PIL import ImageTk
 
-            for st in (
-                state,
-                "idle",
-            ):  # the idle look stands in until this state's frames are drawn
-                if st not in self.frames and st in self.pil:
-                    self.frames[st] = [ImageTk.PhotoImage(f) for f in self.pil[st]]
-            frames = self.frames.get(state) or self.frames.get("idle")
+            # Tk images must be created on the UI thread. Convert all six
+            # decoded animations once, then only swap cached references per tick.
+            if self.pil_ready.is_set() and self.pil and not self.frames:
+                self.frames = {
+                    look: [ImageTk.PhotoImage(frame) for frame in images]
+                    for look, images in self.pil.items()
+                }
+            frames = self.frames.get(animation) or self.frames.get("idle")
             if frames:
                 self.tick += 1
-                i = (
-                    self.tick if state in self.ACTIVE else self.tick // 2
-                )  # calm states turn slowly
-                self.canvas.itemconfigure(self.img, image=frames[i % len(frames)])
+                now = time.monotonic()
+                durations = self.frame_durations.get(animation, ())
+                if animation != self.frame_state:
+                    self.frame_state = animation
+                    self.frame_index = 0
+                    delay = durations[0] if durations else 100
+                    self.frame_deadline = now + delay / 1000
+                elif len(frames) > 1 and now >= self.frame_deadline:
+                    self.frame_index = (self.frame_index + 1) % len(frames)
+                    delay = durations[self.frame_index % len(durations)] if durations else 100
+                    self.frame_deadline = now + delay / 1000
+                self.canvas.itemconfigure(
+                    self.img, image=frames[self.frame_index % len(frames)]
+                )
         self.root.after(70, self._frame)
 
     def run(self):
@@ -1086,14 +1268,14 @@ class UltronApp:
         "starting": (110, 110, 110),
     }
     TIPS = {
-        "idle": 'Ultron: say "Ultron"',
-        "follow": "Ultron: listening for your follow-up",
-        "hearing": "Ultron: hearing you",
-        "thinking": "Ultron: thinking",
-        "speaking": "Ultron: speaking",
-        "paused": "Ultron: microphone off",
-        "error": "Ultron: microphone problem (see desktop.log)",
-        "starting": "Ultron: starting up",
+        "idle": 'REI: di "Rei"',
+        "follow": "REI: escuchando tu respuesta",
+        "hearing": "REI: te escucha",
+        "thinking": "REI: pensando",
+        "speaking": "REI: hablando",
+        "paused": "REI: micrófono apagado",
+        "error": "REI: problema con el micrófono (ver desktop.log)",
+        "starting": "REI: iniciando",
     }
 
     def __init__(self):
@@ -1130,6 +1312,7 @@ class UltronApp:
     def _events(self) -> None:
         """Speak reminders / morning brief and pause while the HUD listens."""
         vision = False
+        last_connection_warning = 0.0
         while True:
             try:
                 d = httpx.get(
@@ -1152,9 +1335,15 @@ class UltronApp:
                     ):  # don't read out stale reminders
                         self.mouth.say(_persona(ev["text"]))
                         if self.icon is not None:
-                            self.icon.notify(ev["text"][:250], "Ultron")
+                            self.icon.notify(ev["text"][:250], "REI")
             except Exception:
-                pass
+                # The widget is deliberately shown before the server is ready.
+                # Keep retrying so a slow server startup never strands it in a
+                # permanent connecting state, but leave a useful diagnostic.
+                now = time.monotonic()
+                if now - last_connection_warning >= 30:
+                    log.warning("Backend %s is not ready; desktop will retry", API)
+                    last_connection_warning = now
             # the float and Pilot's pill follow quickly
             time.sleep(1 if vision or self.pilot else 2)
 
@@ -1209,14 +1398,14 @@ class UltronApp:
             for n in list_mics()
         ]
         return pystray.Menu(
-            Item("Open Ultron", lambda *_: open_hud(), default=True),
+            Item("Abrir REI", lambda *_: open_hud(), default=True),
             Item(
                 "Floating widget",
                 lambda *_: self.toggle_widget(),
                 checked=lambda _i: self.s.get("widget", True),
             ),
             Item(
-                'Listening ("Ultron")',
+                'Escucha ("Rei")',
                 self._toggle("listening"),
                 checked=lambda _i: self.s["listening"],
             ),
@@ -1238,12 +1427,12 @@ class UltronApp:
             ),
             pystray.Menu.SEPARATOR,
             Item(
-                "Support Ultron",
+                "Acerca de OpenJarvis",
                 lambda *_: webbrowser.open(
                     "https://github.com/codeWithNitish01/OpenUltron#support-ultron"
                 ),
             ),
-            Item("Quit Ultron", self.quit),
+            Item("Salir de REI", self.quit),
         )
 
     def toggle_widget(self) -> None:
@@ -1257,13 +1446,17 @@ class UltronApp:
         icon.stop()
 
     def _boot(self) -> None:
-        self.set_state("starting")
-        ensure_services()
-        # Online as soon as the brain answers; the voice models keep loading in the background.
         self.set_state("idle")
+        # Set API/HUD and launch uvicorn before the event poller makes its first
+        # request. ensure_services only starts child processes; it never waits
+        # for their sockets, so this does not delay the widget or audio startup.
+        try:
+            ensure_services(start_hud="--open" in sys.argv)
+        except Exception:
+            log.exception("Could not start backend services; event polling remains active")
         threading.Thread(target=self._events, daemon=True, name="ultron-events").start()
         threading.Thread(target=self.ears.run, daemon=True, name="ultron-ears").start()
-        self.mouth.say("Ultron online.")
+        self.mouth.say("Rei está lista.")
 
     def run(self) -> None:
         import pystray
@@ -1271,7 +1464,7 @@ class UltronApp:
         self.icon = pystray.Icon(
             "ultron",
             self._image(self.COLORS["starting"]),
-            "Ultron: starting up",
+            "REI: iniciando",
             self.menu(),
         )
         threading.Thread(target=self._boot, daemon=True, name="ultron-boot").start()
@@ -1305,7 +1498,10 @@ def watchdog() -> None:
 def main() -> None:
     HOME_DIR.mkdir(exist_ok=True)
     logging.basicConfig(
-        filename=HOME_DIR / "desktop.log",
+        handlers=[RotatingFileHandler(
+            HOME_DIR / "desktop.log", maxBytes=5 * 1024 * 1024,
+            backupCount=2, encoding="utf-8"
+        )],
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
@@ -1325,7 +1521,8 @@ def main() -> None:
     except Exception:
         pass
     load_env()
-    open_hud()  # always show the window with the orb, also after a restart
+    if "--open" in sys.argv:
+        open_hud()
     try:
         UltronApp().run()
     except Exception:
@@ -1336,13 +1533,15 @@ def main() -> None:
 if __name__ == "__main__":
     if "--check" in sys.argv:  # quick self-check, no mic or tray
         assert (
-            _WAKE_PREFIX.sub("", "Hey Ultron, what's the time?").strip()
-            == "what's the time?"
+            _WAKE_PREFIX.sub("", "Oye Rei, dime la hora").strip()
+            == "dime la hora"
         )
         assert (
-            _WAKE_PREFIX.match(" He Ultron")
-            and _WAKE_PREFIX.match("Altron.")
-            and not _WAKE_PREFIX.match("Ultraviolet light")
+            _WAKE_PREFIX.match(" Hey Rei Ayanami")
+            and _WAKE_PREFIX.match("Oye Rey, hola")
+            and _WAKE_PREFIX.match("Ray, dime")
+            and _WAKE_ANY.search("pregúntale a Rei")
+            and not _WAKE_PREFIX.match("reina de corazones")
         )
         assert _HALLUCINATION.match("Thank you.") and not _HALLUCINATION.match(
             "thank you for the help"

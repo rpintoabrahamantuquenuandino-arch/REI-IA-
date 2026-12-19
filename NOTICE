@@ -1,6 +1,12 @@
 Ultron (Open Ultron)
 Copyright 2026 Nitish (https://github.com/codeWithNitish01)
 
+The Rei Ayanami avatar sprites and icon in assets/rei_pet and assets/rei_icon.ico
+are based on work from Chris-zzj/codex-pet-rei
+(https://github.com/Chris-zzj/codex-pet-rei). They are included with attribution
+for non-commercial use under the terms stated by that project. Rei Ayanami and
+Neon Genesis Evangelion are the property of their respective rights holders.
+
 This software is a derivative work based on OpenJarvis
 (https://github.com/open-jarvis/OpenJarvis), used under the Apache License,
 Version 2.0. The Apache License and the original copyright notices are retained

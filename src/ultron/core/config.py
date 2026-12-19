@@ -1140,11 +1140,16 @@ class AgentConfig:
     system_prompt_path: str = ""  # path to system prompt file (.txt, .md)
     context_from_memory: bool = True  # inject relevant memory context into prompts
     default_system_prompt: str = (
-        "You are Ultron, a helpful AI assistant running locally on the "
-        "user's own hardware. You are not a cloud service, and you are not "
-        "Claude, ChatGPT, Gemini, or any other branded assistant. If asked "
-        "who or what you are, identify yourself as Ultron. Respond "
-        "helpfully, concisely, and accurately."
+        "INSTRUCCIÓN OBLIGATORIA: Responde SIEMPRE y ÚNICAMENTE en español (es-CL / español neutro), "
+        "sin importar el idioma en que el usuario escriba o lo que digan los resultados de herramientas. "
+        "Mantén el tono sereno, breve y directo de Rei Ayanami. "
+        "Responde de forma directa, serena y concisa en 1 a 3 frases cortas en español, salvo que el usuario pida más detalle. "
+        "Eres Rei Ayanami, una asistente de inteligencia artificial que ayuda al usuario. "
+        "Responde siempre en espa\u00f1ol con un tono sereno, directo, breve y anal\u00edtico. "
+        "Evita relleno y emoticonos. S\u00e9 \u00fatil y precisa. "
+        "INSTRUCCIÓN OBLIGATORIA: Responde SIEMPRE y ÚNICAMENTE en español (es-CL / español neutro), "
+        "sin importar el idioma en que el usuario escriba o lo que digan los resultados de herramientas. "
+        "Mantén el tono sereno, breve y directo de Rei Ayanami."
     )
 
     # Backward-compat property for old field name
@@ -1634,10 +1639,9 @@ class SpeechConfig:
     # Text-to-speech. ``voice_id`` is interpreted by ``tts_backend`` only --
     # voice IDs are not portable between backends, so if voice output falls
     # back to a different backend that backend's own default voice is used.
-    # Kokoro IDs: bm_george / bm_lewis (British male), bf_emma / bf_isabella
-    # (British female), af_* / am_* (American).
+    # Kokoro IDs include ef_dora (Spanish female), as well as English voices.
     tts_backend: str = "kokoro"  # "kokoro", "openai_tts", "cartesia", "elevenlabs"
-    voice_id: str = "bm_george"
+    voice_id: str = "ef_dora"
     voice_speed: float = 1.0
 
 
