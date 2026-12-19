@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import importlib.util
 import inspect
 import io
 import json
@@ -1072,70 +1073,58 @@ async def speech_health(request: Request):
 _MAX_TTS_CHARS = 5000
 
 
-async def _resolve_tts_backend(request: Request):
-    """Return a healthy TTS backend, resolved once and cached on app state.
+class _EdgeTTSBackend:
+    """Lightweight Edge TTS adapter; imports voice/audio libraries on synthesis."""
 
-    Backends load models on construction, so this stays lazy: a server whose
-    users never ask for audio never pays for it.
-    """
+    backend_id = "edge_tts"
+
+    def health(self) -> bool:
+        return importlib.util.find_spec("edge_tts") is not None
+
+    def available_voices(self) -> list[str]:
+        from ultron import ultron_voice
+
+        return [ultron_voice.VOICE, ultron_voice.VOICE_FALLBACK]
+
+    def synthesize(
+        self,
+        text: str,
+        *,
+        voice_id: str = "",
+        speed: float = 1.0,
+        output_format: str = "wav",
+    ):
+        from ultron import ultron_voice
+        from ultron.speech.tts import TTSResult
+
+        voice = voice_id if voice_id in self.available_voices() else None
+        audio, sample_rate = ultron_voice.synth(text, voice)
+        return TTSResult(
+            audio=ultron_voice.wav_bytes(audio, sample_rate),
+            format="wav",
+            voice_id=voice or ultron_voice.VOICE,
+            sample_rate=sample_rate,
+            metadata={"backend": self.backend_id},
+        )
+
+
+async def _resolve_tts_backend(request: Request):
+    """Return the lightweight Edge TTS backend, cached on app state."""
     app = request.app
     if getattr(app.state, "tts_resolved", False):
         return getattr(app.state, "tts_backend", None)
-
-    # The first health probe can load Kokoro's model. A shared task keeps that
-    # work off the event loop and coalesces concurrent probes, including when
-    # the backend is unavailable. A later request may retry that failure.
-    task = getattr(app.state, "tts_resolution_task", None)
-    if task is None:
-
-        def discover():
-            from ultron.speech._tts_discovery import (
-                get_tts_backend,
-                voice_preferences,
-            )
-
-            config = getattr(app.state, "config", None)
-            if config is None:
-                from ultron.core.config import load_config
-
-                config = load_config()
-
-            preferred, _, _ = voice_preferences(config)
-            return get_tts_backend(preferred)
-
-        task = asyncio.create_task(asyncio.to_thread(discover))
-        app.state.tts_resolution_task = task
-
-    try:
-        backend = await asyncio.shield(task)
-    finally:
-        if task.done() and getattr(app.state, "tts_resolution_task", None) is task:
-            app.state.tts_resolution_task = None
-
-    if backend is not None:
-        app.state.tts_backend = backend
-        app.state.tts_resolved = True
+    backend = _EdgeTTSBackend()
+    app.state.tts_backend = backend if backend.health() else None
+    app.state.tts_resolved = True
+    backend = app.state.tts_backend
     return backend
 
 
 def _tts_voice_and_speed(request: Request, backend) -> tuple[str, float]:
-    """Resolve the voice ID and speed to use with *backend*.
+    """Resolve Rei's configured Edge voice and synthesis speed."""
+    from ultron import ultron_voice
 
-    Voice IDs are not portable between backends, so a configured ``voice_id``
-    applies only when the resolved backend is the configured one; otherwise the
-    fallback backend's own default is used.
-    """
-    from ultron.speech._tts_discovery import default_voice_for, voice_preferences
-
-    config = getattr(request.app.state, "config", None)
-    if config is None:
-        return "", 1.0
-
-    preferred, voice_id, speed = voice_preferences(config)
-    active = getattr(backend, "backend_id", "")
-    if active and active != preferred:
-        voice_id = default_voice_for(active)
-    return voice_id, speed
+    return ultron_voice.VOICE, 1.0
 
 
 @speech_router.post("/synthesize")

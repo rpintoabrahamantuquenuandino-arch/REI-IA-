@@ -34,9 +34,8 @@ STATE: dict[str, Any] = {
 }
 ROUNDS = 8  # screens looked at per request
 MOVED_PX = 40  # the user moving the mouse this far stops the run
-# Through OmniRoute. The default fast model is too weak to drive (it stacked extra
-# presses in tests); this one did 12+30 right every time in ~2 s. Free on NVIDIA.
-MODEL = os.environ.get("ULTRON_PILOT_MODEL", "nvidia/qwen/qwen4-35b-a3b")
+# Pilot's screen controls are sent as text; use the NVIDIA tool/text model.
+MODEL = os.environ.get("ULTRON_BRAIN_MODEL", "").strip() or "nvidia/nemotron-3.5-lightning-30b-a3b"
 IDLE_S = 300  # Pilot switches itself off after 5 quiet minutes: stray audio can't drive
 _RUN = threading.Lock()  # one run at a time: two would fight over the mouse
 
@@ -216,13 +215,19 @@ def _stream(messages: list[dict[str, Any]]):  # -> Iterator[str]
     body: dict[str, Any] = {
         "model": model,
         "messages": messages,
-        "max_tokens": 400,
+        # Pilot emits a series of commands; allow long UI tasks to finish cleanly.
+        "max_tokens": 1200,
         "temperature": 0.1,
         "stream": True,
     }
     tries = [body]
-    if not headers:  # OmniRoute: Pilot's own model first, the brain's if that fails
+    if not headers:  # OmniRoute: Pilot model first, configured brain if that fails
         body["reasoning_effort"] = "none"
+        tries.insert(0, {**body, "model": MODEL})
+    elif (
+        os.environ.get("ULTRON_PROVIDER", "").strip().lower() == "nvidia"
+        and MODEL != model
+    ):
         tries.insert(0, {**body, "model": MODEL})
     for i, req in enumerate(tries):
         try:

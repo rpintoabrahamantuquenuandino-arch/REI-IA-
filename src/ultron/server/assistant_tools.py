@@ -54,6 +54,9 @@ VISION_KEEP = (
     int(VISION_KEEP) if VISION_KEEP.lstrip("-").isdigit() else VISION_KEEP
 )  # Ollama wants -1 as a number
 
+_scheduler_lock = threading.Lock()
+_scheduler_started = False
+
 
 def _fn(
     name: str,
@@ -317,7 +320,7 @@ def _kv(key: str, value: str | None = None) -> str | None:
 
 
 def _scheduler() -> None:
-    """Fire due reminders and the daily morning brief (checked every 15 s)."""
+    """Fire due reminders and the daily morning brief (checked every minute)."""
     brief_at = os.environ.get("ULTRON_BRIEF_TIME", "08:00")
     while True:
         try:
@@ -352,48 +355,16 @@ def _scheduler() -> None:
                 _telegram(f"☀️ {text}")
         except Exception:
             logger.warning("Ultron scheduler error", exc_info=True)
-        time.sleep(15)
-
-
-def _warm_vision() -> None:
-    """Warm local vision only when this installation is using its local brain."""
-    try:
-        httpx.post(
-            f"{LOCAL_URL}/api/generate",
-            json={
-                "model": VISION_MODEL,
-                "keep_alive": VISION_KEEP,
-                "options": {
-                    "num_ctx": 8192,
-                    "num_gpu": int(os.environ.get("ULTRON_NUM_GPU", "999")),
-                },
-            },
-            timeout=180,
-        )
-    except Exception as exc:
-        logger.warning("Couldn't preload %s: %s", VISION_MODEL, exc)
-
-
-def _cloud_brain_active() -> bool:
-    """Avoid waking Ollama for vision when Rei is configured for a cloud brain."""
-    if os.environ.get("ULTRON_PROVIDER", "").strip():
-        return True
-    return any(
-        os.environ.get(key, "").strip()
-        for key in (
-            "NVIDIA_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY",
-            "ANTHROPIC_API_KEY", "ZAI_API_KEY", "DEEPSEEK_API_KEY",
-            "OPENROUTER_API_KEY", "ULTRON_API_KEY",
-        )
-    )
+        time.sleep(60)
 
 
 def start() -> None:
+    global _scheduler_started
+    with _scheduler_lock:
+        if _scheduler_started:
+            return
+        _scheduler_started = True
     threading.Thread(target=_scheduler, name="ultron-scheduler", daemon=True).start()
-    if not _cloud_brain_active():
-        threading.Thread(
-            target=_warm_vision, name="ultron-warm-vision", daemon=True
-        ).start()
 
 
 # -- calendar ---------------------------------------------------------------------

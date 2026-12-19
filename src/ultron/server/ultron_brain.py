@@ -35,9 +35,8 @@ logger = logging.getLogger(__name__)
 
 OMNIROUTE = os.environ.get("OMNIROUTE_URL", "http://127.0.0.1:20128").rstrip("/")
 CLOUD_MODEL = "z-ai/glm-5.3-flash"
-# The brain that picks tools; another model here falls back to the combo when it fails.
-# ponytail: measured 2026-12-15 on replayed real requests: Nemotron Super only *said* it
-# was acting, MiniMax M3.1 acted right but took ~60 s a command. The combo stays.
+# The configured brain is shared by chat, tool calls and Pilot. Providers can override
+# this sentinel with their own default model in _endpoint().
 BRAIN_MODEL = os.environ.get("ULTRON_BRAIN_MODEL", "").strip() or CLOUD_MODEL
 # Any OpenAI-compatible provider instead of OmniRoute: ULTRON_PROVIDER=gemini and its
 # key in ~/.openjarvis/cloud-keys.env (ULTRON_BRAIN_MODEL picks another model).
@@ -477,6 +476,7 @@ def _guard_prompt() -> str:
 def _modules() -> tuple[Any, ...]:
     from ultron.server import (
         assistant_tools,
+        chess_vision,
         browser_control,
         pc_control,
         self_dev,
@@ -487,6 +487,7 @@ def _modules() -> tuple[Any, ...]:
         pc_control,
         browser_control,
         assistant_tools,
+        chess_vision,
         sentinel_mode,
         self_dev,
     ]
@@ -537,6 +538,10 @@ def _chat(messages: list[dict[str, Any]], tools: bool) -> dict[str, Any]:
             headers=headers,
             timeout=httpx.Timeout(12.0, connect=5.0),
         )
+        if tools and os.environ.get("ULTRON_PROVIDER", "").strip().lower() == "nvidia" and r.status_code in (400, 404):
+            logger.warning("NVIDIA rejected tool payload with HTTP %s; retrying without tools", r.status_code)
+            body.pop("tools", None)
+            r = httpx.post(url, json=body, headers=headers, timeout=httpx.Timeout(12.0, connect=5.0))
         if r.is_error and os.environ.get("ULTRON_PROVIDER", "").strip().lower() == "nvidia":
             logger.error("NVIDIA chat HTTP %s: %s", r.status_code, r.text)
         r.raise_for_status()
@@ -553,6 +558,7 @@ def _chat_stream(  # -> Generator[str, None, dict]
     own_browser: bool = True,
     model: str = BRAIN_MODEL,
     effort: str | None = None,
+    _without_tools: bool = False,
 ):
     """Streamed completion with tools: yields text deltas, returns the full
     message (content + tool_calls). The combo, then the local model, if it fails first."""
@@ -560,13 +566,14 @@ def _chat_stream(  # -> Generator[str, None, dict]
     body = {
         "model": model_id,
         "messages": messages,
-        "max_tokens": 2000 if effort else 700,  # thinking counts toward the limit
+        "max_tokens": 2400 if effort else 1600,  # leave room for complete tool/JSON replies
         "temperature": float(
             os.environ.get("ULTRON_BRAIN_TEMP", "0.2")
         ),  # steady tool picks
         "stream": True,
-        "tools": _tools(own_browser),
     }
+    if not _without_tools:
+        body["tools"] = _tools(own_browser)
     if "glm" in model_id.lower() or "nemotron" in model_id.lower():
         body["reasoning_effort"] = effort or os.environ.get("ULTRON_BRAIN_EFFORT", "low")
     if headers:  # a provider directly: some reject reasoning_effort
@@ -624,6 +631,27 @@ def _chat_stream(  # -> Generator[str, None, dict]
     except Exception as exc:
         if content or calls:
             raise
+        # NVIDIA's OpenAI-compatible endpoint can return 400/404 for a model/tool
+        # combination. Retry the same model and prompt without the tool schema before
+        # considering the general model fallback.
+        if (
+            not _without_tools
+            and os.environ.get("ULTRON_PROVIDER", "").strip().lower() == "nvidia"
+            and isinstance(exc, httpx.HTTPStatusError)
+            and exc.response.status_code in (400, 404)
+        ):
+            logger.warning("NVIDIA rejected tool payload; retrying %s without tools", model_id)
+            return (yield from _chat_stream(messages, own_browser, model, effort, True))
+        configured = os.environ.get("ULTRON_BRAIN_MODEL", "").strip()
+        if (
+            os.environ.get("ULTRON_PROVIDER", "").strip().lower() == "nvidia"
+            and isinstance(exc, httpx.HTTPStatusError)
+            and exc.response.status_code == 404
+            and configured
+            and model != configured
+        ):
+            logger.warning("NVIDIA model %s returned 404; retrying ULTRON_BRAIN_MODEL", model_id)
+            return (yield from _chat_stream(messages, own_browser, configured, effort))
         if model != CLOUD_MODEL:
             logger.warning("Brain %s failed (%s); using %s", model, exc, CLOUD_MODEL)
             return (yield from _chat_stream(messages, own_browser, CLOUD_MODEL, effort))

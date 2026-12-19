@@ -10,7 +10,6 @@ import asyncio
 import io
 import os
 import re
-import threading
 
 import numpy as np
 
@@ -18,19 +17,6 @@ VOICE = os.environ.get("ULTRON_VOICE", "es-CL-CatalinaNeural")
 VOICE_FALLBACK = os.environ.get("ULTRON_VOICE_FALLBACK", "es-ES-ElviraNeural")
 PITCH = os.environ.get("ULTRON_PITCH", "+0Hz")
 RATE = os.environ.get("ULTRON_RATE", "-6%")
-def warm() -> None:
-    """Import the voice libraries in the background so the first reply isn't late.
-
-    Import the Edge and audio libraries before the first spoken sentence.
-    """
-
-    def load() -> None:
-        import edge_tts  # noqa: F401
-        import soundfile  # noqa: F401
-
-    threading.Thread(target=load, name="ultron-voice-warm", daemon=True).start()
-
-
 def synth(text: str, voice: str | None = None) -> tuple[np.ndarray, int]:
     """Return clean mono float32 Edge TTS audio and its sample rate."""
     import edge_tts

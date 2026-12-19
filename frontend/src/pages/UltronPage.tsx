@@ -42,25 +42,13 @@ const ACCENTS = {
 } as const;
 type Accent = keyof typeof ACCENTS;
 
-const KOKORO_VOICES = [
-  ['ef_dora', 'Dora — Spanish female'],
-  ['bm_george', 'George — British male'],
-  ['bm_lewis', 'Lewis — British male'],
-  ['bf_emma', 'Emma — British female'],
-  ['bf_isabella', 'Isabella — British female'],
-  ['am_adam', 'Adam — American male'],
-  ['am_michael', 'Michael — American male'],
-  ['af_heart', 'Heart — American female'],
-  ['af_bella', 'Bella — American female'],
-] as const;
-
 type Settings = {
   accent: Accent;
   ears: 'browser' | 'whisper'; // browser = Edge/Chrome cloud recognition, live + fast
   lang: 'es-CL' | 'es-ES' | 'en-IN' | 'en-GB' | 'en-US' | 'hi-IN';
-  engine: 'ultron' | 'browser' | 'kokoro';
+  engine: 'ultron' | 'browser' | 'edge';
   browserVoice: string; // '' = best British voice available
-  kokoroVoice: string;
+  edgeVoice: string;
   rate: number;
   model: 'ultron-free' | 'qwen3.5:2b';
   replyStyle: 'short' | 'detailed';
@@ -79,7 +67,7 @@ const DEFAULTS: Settings = {
   lang: 'es-CL',
   engine: 'ultron',
   browserVoice: '',
-  kokoroVoice: 'ef_dora',
+  edgeVoice: 'es-CL-CatalinaNeural',
   rate: 1.05,
   model: 'ultron-free',
   replyStyle: 'short',
@@ -137,6 +125,8 @@ function loadSettings(): Settings {
     // Ultron -> Ultron: move old saved settings onto Ultron's voice and colour once.
     if (saved.ultron !== 2) Object.assign(saved, { ultron: 2, engine: 'ultron', accent: 'ultron' });
     // An older build saved the humanoid as an orb style; it is a separate look now.
+    if (saved.engine === 'kokoro') saved.engine = 'edge';
+    delete saved.kokoroVoice;
     if (saved.orb !== 'neural' && saved.orb !== 'classic') delete saved.orb;
     return { ...DEFAULTS, ...saved };
   } catch {
@@ -406,7 +396,7 @@ export function UltronPage() {
         })
         .catch(() => undefined);
     load();
-    const id = setInterval(load, 2500);
+    const id = setInterval(load, 10000);
     return () => clearInterval(id);
   }, []);
 
@@ -743,7 +733,7 @@ export function UltronPage() {
   resumeRef.current = resume;
 
   // ----------------------------------------------------------------- speaking
-  const playKokoro = useCallback(async (blob: Blob, runId: number) => {
+  const playAudio = useCallback(async (blob: Blob, runId: number) => {
     const ctx = ctxRef.current ?? new AudioContext();
     ctxRef.current = ctx;
     if (!outAnalyserRef.current) {
@@ -845,8 +835,8 @@ export function UltronPage() {
         const clean = cleanForSpeech(sentence, s.creator);
         if (!/[a-z0-9\u0900-\u097f]/i.test(clean)) return; // Hindi-only sentences are speech too
         const audio =
-          engine === 'kokoro'
-            ? synthesizeSpeech(clean, { voiceId: s.kokoroVoice, speed: s.rate, signal: abort.signal }).catch(() => null)
+          engine === 'edge'
+            ? synthesizeSpeech(clean, { voiceId: s.edgeVoice, speed: s.rate, signal: abort.signal }).catch(() => null)
             : engine === 'ultron'
               ? ultronSpeech(clean, abort.signal).catch(() => null)
               : null;
@@ -855,7 +845,7 @@ export function UltronPage() {
           const blob = await audio;
           if (runId !== runIdRef.current) return;
           if (phaseRef.current !== 'speaking') go('speaking');
-          if (engine !== 'browser' && blob) await playKokoro(blob, runId);
+          if (engine !== 'browser' && blob) await playAudio(blob, runId);
           else await playBrowser(clean, runId);
         });
       };
@@ -983,7 +973,7 @@ export function UltronPage() {
       abortRef.current = null;
       resume();
     },
-    [go, orbBeat, playBrowser, playKokoro, resume, say],
+    [go, orbBeat, playBrowser, playAudio, resume, say],
   );
 
   /** Speak a server event (fired reminder, morning brief) without asking the model. */
@@ -1000,15 +990,15 @@ export function UltronPage() {
         if (s.engine !== 'browser') {
           const blob = await (s.engine === 'ultron'
             ? ultronSpeech(part)
-            : synthesizeSpeech(part, { voiceId: s.kokoroVoice, speed: s.rate })).catch(() => null);
-          if (blob) await playKokoro(blob, runId);
+            : synthesizeSpeech(part, { voiceId: s.edgeVoice, speed: s.rate })).catch(() => null);
+          if (blob) await playAudio(blob, runId);
           else await playBrowser(part, runId);
         } else await playBrowser(part, runId);
       }
       markSpoke();
       if (runId === runIdRef.current) resume();
     },
-    [go, playBrowser, playKokoro, resume, say],
+    [go, playBrowser, playAudio, resume, say],
   );
 
   // Reminders and the morning brief. While this page is listening it speaks
@@ -1551,7 +1541,7 @@ export function UltronPage() {
             <dt>Ears</dt>
             <dd>{settings.ears === 'browser' ? `Browser · ${settings.lang}` : 'Whisper · local'}</dd>
             <dt>Voice</dt>
-            <dd>{settings.engine === 'ultron' ? 'REI' : settings.engine === 'browser' ? pickBrowserVoice(settings.browserVoice)?.name.replace(/^Microsoft /, '') || 'Browser' : `Kokoro · ${settings.kokoroVoice}`}</dd>
+            <dd>{settings.engine === 'ultron' ? 'REI · Edge TTS' : settings.engine === 'browser' ? pickBrowserVoice(settings.browserVoice)?.name.replace(/^Microsoft /, '') || 'Browser' : `Edge TTS · ${settings.edgeVoice}`}</dd>
             <dt>Uptime</dt>
             <dd>{stats ? uptime(stats.uptime_s) : 'connecting…'}</dd>
           </dl>
@@ -1829,7 +1819,7 @@ export function UltronPage() {
               <select value={settings.engine} onChange={(e) => update({ engine: e.target.value as Settings['engine'] })}>
                 <option value="ultron">REI (Edge neural voice)</option>
                 <option value="browser">Instant (browser neural voices)</option>
-                <option value="kokoro">Kokoro (local, ~3 s per sentence)</option>
+                <option value="edge">Edge TTS (Catalina, Elvira fallback)</option>
               </select>
             </label>
 
@@ -1850,12 +1840,9 @@ export function UltronPage() {
             ) : (
               <label>
                 Voice
-                <select value={settings.kokoroVoice} onChange={(e) => update({ kokoroVoice: e.target.value })}>
-                  {KOKORO_VOICES.map(([id, name]) => (
-                    <option key={id} value={id}>
-                      {name}
-                    </option>
-                  ))}
+                <select value={settings.edgeVoice} onChange={(e) => update({ edgeVoice: e.target.value })}>
+                  <option value="es-CL-CatalinaNeural">Catalina (Chile)</option>
+                  <option value="es-ES-ElviraNeural">Elvira (España, respaldo)</option>
                 </select>
               </label>
             )}

@@ -146,6 +146,7 @@ def start() -> None:
 
 def usage(day: str = "today", top: int = 10) -> dict[str, Any]:
     """Minutes per app for 'today', 'yesterday' or an ISO date (YYYY-MM-DD)."""
+    start()
     d = {"today": date.today(), "yesterday": date.today() - timedelta(days=1)}.get(
         str(day).lower().strip()
     )

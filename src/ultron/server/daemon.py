@@ -4,11 +4,25 @@ from __future__ import annotations
 
 import os
 import socket
+import logging
 from typing import Any
 
 import uvicorn
 
 from ultron.cli.daemon_cmd import clear_server_state, record_server_state
+
+
+class _QuietPollingAccessLog(logging.Filter):
+    """Drop routine access lines from endpoints the HUD polls continuously."""
+
+    _quiet_paths = {"/health", "/v1/ultron/stats", "/v1/ultron/events"}
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        args = record.args
+        if not isinstance(args, tuple) or len(args) < 3:
+            return True
+        path = str(args[2]).split("?", 1)[0]
+        return path not in self._quiet_paths
 
 
 class DaemonServer(uvicorn.Server):
@@ -30,6 +44,9 @@ class DaemonServer(uvicorn.Server):
 
 
 def run_server(app: Any, *, host: str, port: int, log_level: str = "info") -> None:
+    access_logger = logging.getLogger("uvicorn.access")
+    if not any(isinstance(f, _QuietPollingAccessLog) for f in access_logger.filters):
+        access_logger.addFilter(_QuietPollingAccessLog())
     server = DaemonServer(
         uvicorn.Config(app, host=host, port=port, log_level=log_level)
     )

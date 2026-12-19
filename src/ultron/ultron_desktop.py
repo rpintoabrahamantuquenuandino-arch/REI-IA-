@@ -1,17 +1,15 @@
-"""Rei desktop app: a tray icon that keeps Rei running in the background
-and always listening for "Rei".
+"""Rei desktop app: a tray icon and optional local wake-word listener.
 
 Run:  .venv\\Scripts\\pythonw.exe -m ultron.ultron_desktop
 (the tray menu can also make it start with Windows).
 
 Privacy by design:
-- Microphone audio never leaves this PC. The wake word and
-  speech-to-text (faster-whisper) both run locally. Only the sentence you say
-  after "Rei" is sent, as text, to the local server on 127.0.0.1.
+- Local wake-word listening is off at startup and can be enabled from the tray.
+  When enabled, the mic, wake word and speech-to-text stay on this PC. Only
+  recognized text is sent to the local server on 127.0.0.1.
 - After a reply Rei listens for a follow-up for a few seconds only, so
   nearby conversation isn't transcribed and sent to the cloud.
-- "Private voice" in the tray speaks with the offline Windows voice, so reply
-  text isn't sent to Microsoft's online neural voice either.
+- Spoken replies use Edge TTS with Catalina and Elvira as the fallback voice.
 - The mic pauses while the HUD page is listening (no double answers), and
   "Listening" in the tray turns it off completely.
 """
@@ -33,7 +31,6 @@ import threading
 import time
 import webbrowser
 from pathlib import Path
-from urllib.parse import urlparse
 
 import httpx
 import numpy as np
@@ -56,8 +53,7 @@ RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 log = logging.getLogger("ultron.desktop")
 
 _DEFAULTS = {
-    "listening": True,
-    "private_voice": False,
+    "listening": False,
     "mic": "",
     "voice": "es-CL-CatalinaNeural",
     "wake_threshold": 0.5,
@@ -88,6 +84,9 @@ _VIRTUAL = re.compile(
 def load_settings() -> dict:
     try:
         s = {**_DEFAULTS, **json.loads(SETTINGS.read_text(encoding="utf-8"))}
+        # Local Whisper is opt-in each launch; opening the tray never loads models.
+        s["listening"] = False
+        s.pop("private_voice", None)
         if s["voice"] == "en-GB-RyanNeural":  # the old Ultron voice -> Ultron's
             s["voice"] = ""
         return s
@@ -118,6 +117,27 @@ def load_env() -> None:
                     os.environ[k.strip()] = v.strip()
     except OSError:
         log.warning("No key file at %s", KEYS)
+    # Rei must not depend on the optional local OmniRoute service. If a direct
+    # provider key is configured, select that provider before starting the API.
+    if not os.environ.get("ULTRON_PROVIDER") and not os.environ.get("OMNIROUTE_URL"):
+        for provider, key in (
+            ("glm", "ZAI_API_KEY"),
+            ("nvidia", "NVIDIA_API_KEY"),
+            ("deepseek", "DEEPSEEK_API_KEY"),
+            ("openrouter", "OPENROUTER_API_KEY"),
+            ("openai", "OPENAI_API_KEY"),
+            ("gemini", "GEMINI_API_KEY"),
+            ("claude", "ANTHROPIC_API_KEY"),
+        ):
+            if os.environ.get(key, "").strip():
+                os.environ["ULTRON_PROVIDER"] = provider
+                log.info("Using configured %s provider directly", provider)
+                break
+        if not os.environ.get("ULTRON_PROVIDER"):
+            log.warning(
+                "No direct LLM provider key is configured; set ULTRON_PROVIDER "
+                "and its API key, or configure OMNIROUTE_URL"
+            )
 
 
 def _port_open(port: int) -> bool:
@@ -168,23 +188,6 @@ def _api_port() -> int:
     return _pick_port(8000, _is_ultron, "ULTRON_API_PORT")
 
 
-def _uses_local_omniroute() -> bool:
-    """False when OMNIROUTE_URL points elsewhere or ULTRON_PROVIDER skips OmniRoute."""
-    if os.environ.get("ULTRON_PROVIDER"):
-        return False
-    if any(
-        os.environ.get(key, "").strip()
-        for key in (
-            "NVIDIA_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY",
-            "ANTHROPIC_API_KEY", "ZAI_API_KEY", "DEEPSEEK_API_KEY",
-            "OPENROUTER_API_KEY", "ULTRON_API_KEY",
-        )
-    ):
-        return False
-    url = urlparse(os.environ.get("OMNIROUTE_URL", "http://127.0.0.1:20128"))
-    return url.hostname in ("127.0.0.1", "localhost", "::1") and url.port == 20128
-
-
 def _open_service_log():
     """Keep child process output bounded without creating files outside this checkout."""
     path = ROOT / "desktop-services.log"
@@ -202,18 +205,6 @@ def ensure_services(start_hud: bool = False) -> None:
     """Start backend services, and the development HUD only when requested."""
     global API, HUD, HUD_PORT
     out = _open_service_log()  # noqa: SIM115 -- lives as long as the children
-    if _uses_local_omniroute() and not _port_open(20128):
-        omni = Path(os.environ.get("APPDATA", "")) / "npm" / "omniroute.cmd"
-        log.info("Starting OmniRoute")
-        _CHILDREN.append(
-            subprocess.Popen(
-                [str(omni), "--no-open"],  # nosemgrep
-                cwd=Path.home(),
-                stdout=out,
-                stderr=out,
-                creationflags=NOWIN,
-            )
-        )
     port = _api_port()
     API = f"http://127.0.0.1:{port}"
     HUD_PORT = _pick_port(5173, _is_hud, "ULTRON_HUD_PORT")
@@ -371,12 +362,8 @@ class Mouth:
         self.busy = False
         self.last_spoke = 0.0
         self.said: collections.deque = collections.deque(maxlen=8)  # (time, sentence)
-        self._sapi = None
         from ultron import ultron_voice
 
-        threading.Thread(
-            target=ultron_voice.warm, daemon=True, name="ultron-voice-warm"
-        ).start()  # keep scipy's first import off the widget startup path
         threading.Thread(target=self._synth, daemon=True, name="ultron-voice").start()
         threading.Thread(target=self._loop, daemon=True, name="ultron-mouth").start()
 
@@ -389,11 +376,6 @@ class Mouth:
 
         self.gen += 1
         sd.stop()
-        if self._sapi is not None:
-            try:
-                self._sapi.Speak("", 3)  # SVSFlagsAsync | SVSFPurgeBeforeSpeak
-            except Exception:
-                pass
 
     def echo(self, heard: str) -> bool:
         """True when the mic only caught Ultron's own recent words (the desktop mic has no echo cancelling)."""
@@ -408,36 +390,21 @@ class Mouth:
 
         return ultron_voice.synth(text, self.s.get("voice") or None)
 
-    def _local(self, text: str, gen: int) -> None:
-        import comtypes.client
-
-        if self._sapi is None:
-            self._sapi = comtypes.client.CreateObject("SAPI.SpVoice")
-        self._sapi.Speak(text, 1)  # async
-        while gen == self.gen and not self._sapi.WaitUntilDone(100):
-            pass
-
     def _synth(self) -> None:
         while True:
             gen, text = self.q.get()
             if gen != self.gen:
                 continue
             audio = None
-            if not self.s["private_voice"]:
-                try:
-                    audio = self._edge(text)
-                except Exception as exc:
-                    log.warning(
-                        "Online voice failed (%s); using the offline voice",
-                        type(exc).__name__,
-                    )
+            try:
+                audio = self._edge(text)
+            except Exception as exc:
+                log.warning("Edge TTS failed (%s)", type(exc).__name__)
             self.ready.put((gen, text, audio))
 
     def _loop(self) -> None:
-        import comtypes
         import sounddevice as sd
 
-        comtypes.CoInitialize()
         while True:
             gen, text, audio = self.ready.get()
             if gen != self.gen:
@@ -450,8 +417,6 @@ class Mouth:
                         with AUDIO_LOCK:
                             sd.play(*audio)
                             sd.wait()
-                    else:
-                        self._local(text, gen)
             except Exception:
                 log.warning("Speaking failed", exc_info=True)
             finally:
@@ -585,6 +550,9 @@ class Ears:
     def __init__(self, app: UltronApp):
         self.app = app
         self.restart = threading.Event()
+        self.enabled = threading.Event()
+        if app.s.get("listening", False):
+            self.enabled.set()
 
     def _models(self):
         from faster_whisper import WhisperModel
@@ -615,12 +583,28 @@ class Ears:
         return heard
 
     def run(self) -> None:
-        import sounddevice as sd
-
-        wake, stt = self._models()
-        log.info("Ears ready")
+        models = None
         while True:
+            if not self.enabled.wait():
+                continue
+            import sounddevice as sd
+
+            if models is None:
+                try:
+                    models = self._models()
+                    log.info("Ears ready")
+                except Exception:
+                    log.warning("Local voice models unavailable", exc_info=True)
+                    self.app.set_state("error")
+                    self.enabled.clear()
+                    self.app.s["listening"] = False
+                    save_settings(self.app.s)
+                    continue
+            wake, stt = models
             self.restart.clear()
+            if not self.enabled.is_set():
+                models = wake = stt = None
+                continue
             dev = pick_mic(self.app.s["mic"])
             try:
                 with sd.InputStream(
@@ -638,6 +622,9 @@ class Ears:
                     )
                     self._loop(stream, wake, stt)
             except Exception:
+                if not self.enabled.is_set():
+                    models = wake = stt = None
+                    continue
                 log.warning("Microphone error; retrying in 5 s", exc_info=True)
                 self.app.set_state("error")
                 time.sleep(5)
@@ -649,6 +636,8 @@ class Ears:
                         sd._initialize()
                 except Exception:
                     log.warning("Audio reset failed", exc_info=True)
+            if not self.enabled.is_set():
+                models = wake = stt = None
 
     def _loop(self, stream, wake, stt) -> None:
         s = self.app.s
@@ -1371,8 +1360,13 @@ class UltronApp:
         def fn(_icon, _item):
             self.s[key] = not self.s[key]
             save_settings(self.s)
-            if key == "listening" and not self.s[key]:
-                self.mouth.stop()
+            if key == "listening":
+                if self.s[key]:
+                    self.ears.enabled.set()
+                else:
+                    self.ears.enabled.clear()
+                    self.ears.restart.set()
+                    self.mouth.stop()
 
         return fn
 
@@ -1408,11 +1402,6 @@ class UltronApp:
                 'Escucha ("Rei")',
                 self._toggle("listening"),
                 checked=lambda _i: self.s["listening"],
-            ),
-            Item(
-                "Private voice (offline, robotic)",
-                self._toggle("private_voice"),
-                checked=lambda _i: self.s["private_voice"],
             ),
             Item("Microphone", pystray.Menu(*mics)),
             Item(

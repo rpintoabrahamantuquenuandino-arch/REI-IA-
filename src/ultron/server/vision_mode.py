@@ -19,29 +19,12 @@ import httpx
 
 logger = logging.getLogger(__name__)
 
-# Free tiers, fastest first; the local model is the offline backup.
+# NVIDIA vision first; the local model is the offline backup.
 CLOUD = [
     (
         "https://integrate.api.nvidia.com/v1",
         "NVIDIA_API_KEY",
-        os.environ.get("ULTRON_VISION_CLOUD", "nvidia/nemotron-3.5-super-vl-120b-a12b"),
-    ),
-    # Read the test photo in 2.8 s while Super VL hung (2026-12-16).
-    (
-        "https://integrate.api.nvidia.com/v1",
-        "NVIDIA_API_KEY",
-        "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
-    ),
-    (
-        "https://openrouter.ai/api/v1",
-        "OPENROUTER_API_KEY",
-        "nvidia/nemotron-3.5-super-vl:free",
-    ),
-    # 3.9 s when NVIDIA's vision stalled (2026-12-16); rate limits fail fast.
-    (
-        "https://openrouter.ai/api/v1",
-        "OPENROUTER_API_KEY",
-        "google/gemma-4-26b-a4b-it:free",
+        "nvidia/nemotron-3.5-super-vl-120b-a12b",
     ),
 ]
 
@@ -83,35 +66,48 @@ def look(
     b64 = jpeg_b64(image)
     text = prompt or PROMPT.format(q=question.strip()[:400] or "What do you see?")
     keys = _load_keys()
-    for base, key_name, model in sorted(CLOUD, key=lambda c: prefer not in c[2]):
+    candidates = sorted(CLOUD, key=lambda c: prefer not in c[2])
+    for base, key_name, model in candidates:
         key = keys.get(key_name) or os.environ.get(key_name)
         if not key or time.time() - _DOWN.get(model, 0) < DOWN_FOR:
             continue
         try:
+            payload = {
+                "model": model,
+                "max_tokens": 1200,
+                "reasoning_effort": "none",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": text},
+                            {
+                                "type": "image_url",
+                                "image_url": {"url": f"data:image/jpeg;base64,{b64}"},
+                            },
+                        ],
+                    }
+                ],
+            }
             r = httpx.post(
                 f"{base}/chat/completions",
                 headers={"Authorization": f"Bearer {key}"},
-                json={
-                    "model": model,
-                    "max_tokens": 400,
-                    "reasoning_effort": "none",  # 1-2 s instead of 8 s of thinking
-                    "messages": [
-                        {
-                            "role": "user",
-                            "content": [
-                                {"type": "text", "text": text},
-                                {
-                                    "type": "image_url",
-                                    "image_url": {
-                                        "url": f"data:image/jpeg;base64,{b64}"
-                                    },
-                                },
-                            ],
-                        }
-                    ],
-                },
+                json=payload,
                 timeout=15,  # a slow provider hands over to the next quickly
             )
+            if r.status_code == 404 and key_name == "NVIDIA_API_KEY":
+                fallback = "google/gemma-3-12b-it"
+                configured = os.environ.get("ULTRON_BRAIN_MODEL", "").strip()
+                if configured:
+                    fallback = configured
+                if fallback and fallback != model:
+                    retry_body = {**payload, "model": fallback}
+                    r = httpx.post(
+                        f"{base}/chat/completions",
+                        headers={"Authorization": f"Bearer {key}"},
+                        json=retry_body,
+                        timeout=30,
+                    )
             r.raise_for_status()
             out = (r.json()["choices"][0]["message"].get("content") or "").strip()
             if out:
