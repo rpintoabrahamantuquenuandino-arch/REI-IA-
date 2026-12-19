@@ -1,0 +1,6 @@
+{
+  "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq -": {"move_uci":"e2e4","san":"e4","gm_style":"Carlsen","idea":"Ocupo el centro y abro líneas para desarrollar las piezas."},
+  "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3": {"move_uci":"c7c5","san":"c5","gm_style":"Kasparov","idea":"Ataco el centro desde el flanco y creo desequilibrio dinámico."},
+  "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq -": {"move_uci":"e7e5","san":"e5","gm_style":"Carlsen","idea":"Respondo en el centro y libero el desarrollo natural."},
+  "rnbqkbnr/pppppppp/8/8/8/2P5/PP1PPPPP/RNBQKBNR b KQkq -": {"move_uci":"e7e5","san":"e5","gm_style":"Carlsen","idea":"Tomo espacio central frente a la Apertura Inglesa."}
+}
