@@ -1983,6 +1983,17 @@ def ultron_vision(request: Request, on: bool, mini: bool = False) -> dict[str, A
     return {"on": _VISION["on"], "mini": _VISION["mini"]}
 
 
+@ultron_router.post("/v1/ultron/chess")
+def ultron_chess(request: Request, payload: dict[str, Any]) -> dict[str, Any]:
+    """Analyze the visible chessboard and optionally make the requested move."""
+    _check(request)
+    from ultron.server import chess_vision
+
+    action = str(payload.get("accion", "analizar"))
+    said = str(payload.get("said", action))
+    return chess_vision.run("chess_screen", {"accion": action}, said)
+
+
 @ultron_router.post("/v1/ultron/pilot")
 def ultron_pilot(request: Request, on: bool) -> dict[str, Any]:
     """The HUD's Pilot button and the tray menu turn Pilot mode on or off."""

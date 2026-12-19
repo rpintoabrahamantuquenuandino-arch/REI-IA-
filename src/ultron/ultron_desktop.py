@@ -35,7 +35,6 @@ from pathlib import Path
 import httpx
 import numpy as np
 
-from ultron import voice_id
 from ultron.core.paths import get_config_dir
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -73,9 +72,19 @@ _WAKE_PREFIX = re.compile(
 )
 _WAKE_ANY = re.compile(r"\b" + _REI_WAKE + r"\b", re.I)
 _STT_HINTS = "Rei, Rei Ayanami, Rey, Ray, oye Rei, hey Rei, correo, calendario, recordatorio, YouTube, Chrome, bug bounty, recon, Telegram, Gmail."
+_CHESS_REQUEST = re.compile(
+    r"\b(ajedrez|tablero de ajedrez|partida de ajedrez|stockfish)\b", re.I
+)
 _VIRTUAL = re.compile(
     r"virtual|oculus|vad|stereo mix|sound mapper|hands-free|cable|voicemeeter", re.I
 )
+
+
+def _is_owner(audio: np.ndarray) -> bool:
+    # Keep ONNX Runtime out of the Tk process until local ears are explicitly enabled.
+    from ultron import voice_id
+
+    return voice_id.is_owner(audio)
 
 
 # -- settings / environment --------------------------------------------------------
@@ -105,8 +114,13 @@ def load_env() -> None:
         "ULTRON_NUM_CTX": "8192",
         "ULTRON_NUM_GPU": "999",
         "UV_NO_SYNC": "1",
+        # Native audio stacks (PortAudio/CTranslate2/ONNX Runtime) have caused
+        # unrecoverable Windows heap corruption inside the Tk desktop process.
+        # The browser HUD and text bar remain available without local ears.
+        "ULTRON_DISABLE_LOCAL_EARS": "1",
     }.items():
         os.environ.setdefault(k, v)
+    _load_server_address()
     os.environ["PATH"] += os.pathsep + r"C:\Program Files\eSpeak NG"
     try:
         for line in KEYS.read_text(encoding="utf-8-sig").splitlines():
@@ -162,6 +176,18 @@ def _is_ultron(port: int) -> bool:
         )
     except (httpx.HTTPError, ValueError, TypeError):
         return False
+
+
+def _load_server_address() -> None:
+    """Use the daemon's recorded port when available; otherwise retain localhost:8000."""
+    global API
+    try:
+        state = json.loads((HOME_DIR / "server.json").read_text(encoding="utf-8"))
+        port = state.get("port") if isinstance(state, dict) else None
+        if type(port) is int and 1 <= port <= 65535:
+            API = f"http://127.0.0.1:{port}"
+    except (OSError, ValueError):
+        pass
 
 
 def _is_hud(port: int) -> bool:
@@ -461,6 +487,10 @@ class Brain:
         self.history: list[dict] = []
 
     def ask(self, text: str, on_text=None) -> str:
+        if _CHESS_REQUEST.search(text):
+            answer = self._chess(text)
+            self.mouth.say(answer)
+            return answer
         self.history.append({"role": "user", "content": text})
         messages = [
             {"role": "system", "content": self.SYSTEM},
@@ -500,6 +530,32 @@ class Brain:
         # History goes back to the cloud, so it keeps "my creator" (no name).
         self.history.append({"role": "assistant", "content": full.strip()})
         return full
+
+    @staticmethod
+    def _chess(text: str) -> str:
+        """Call the local chess endpoint, allowing the backend time to finish booting."""
+        payload = {"accion": "jugar" if re.search(r"\b(juega|jugar|mueve|mover)\b", text, re.I) else "analizar", "said": text}
+        last_error = None
+        for attempt in range(4):
+            try:
+                response = httpx.post(f"{API}/v1/ultron/chess", json=payload, timeout=15.0)
+                if response.status_code >= 500 and attempt < 3:
+                    time.sleep(0.5 * (attempt + 1))
+                    continue
+                response.raise_for_status()
+                result = response.json()
+                explanation = str(result.get("explicacion_breve", "")).strip()
+                move = str(result.get("mejor_jugada_algebraica", "")).strip()
+                state = str(result.get("estado", "")).strip()
+                if move:
+                    return f"La mejor jugada es {move}. {explanation}".strip()
+                return explanation or state or "No pude analizar el tablero visible."
+            except (httpx.HTTPError, ValueError) as exc:
+                last_error = exc
+                if attempt < 3:
+                    time.sleep(0.5 * (attempt + 1))
+        log.warning("Chess server request failed: %s", last_error)
+        return "No pude iniciar la partida: el servidor de análisis está fuera de servicio."
 
 
 # -- ears ------------------------------------------------------------------------------------
@@ -551,7 +607,11 @@ class Ears:
         self.app = app
         self.restart = threading.Event()
         self.enabled = threading.Event()
-        if app.s.get("listening", False):
+        self.disabled = (
+            os.environ.get("ULTRON_DISABLE_LOCAL_EARS", "1").strip().lower()
+            not in {"0", "false", "no"}
+        )
+        if app.s.get("listening", False) and not self.disabled:
             self.enabled.set()
 
     def _models(self):
@@ -583,6 +643,9 @@ class Ears:
         return heard
 
     def run(self) -> None:
+        if self.disabled:
+            log.info("Local ears disabled by ULTRON_DISABLE_LOCAL_EARS")
+            return
         models = None
         while True:
             if not self.enabled.wait():
@@ -687,7 +750,7 @@ class Ears:
                 frames = [*pre, *frames]
                 pre.clear()
                 heard = self.burst_text(wake, audio)
-                if _WAKE_ANY.search(heard) and voice_id.is_owner(audio):
+                if _WAKE_ANY.search(heard) and _is_owner(audio):
                     mouth.stop()
                     self.app.set_state("hearing")
                     self._hear(stream, stt, frames, noise, wake_word=True)
@@ -696,7 +759,7 @@ class Ears:
                     and is_barge_in(
                         heard, [t for at, t in mouth.said if time.time() - at < 20]
                     )
-                    and voice_id.is_owner(audio)
+                    and _is_owner(audio)
                 ):
                     # You talked over Rei: stop and listen, no wake word needed.
                     log.info("Barge-in")
@@ -749,7 +812,7 @@ class Ears:
                 self.app.mouth.say("Sí. Te escucho.")
                 self.app.conversing = True
             return
-        if not voice_id.is_owner(audio):
+        if not _is_owner(audio):
             log.info("Ignored: not the owner's voice")
             return
         if _LEARN.search(text):
@@ -1361,8 +1424,14 @@ class UltronApp:
             self.s[key] = not self.s[key]
             save_settings(self.s)
             if key == "listening":
-                if self.s[key]:
+                if self.s[key] and not self.ears.disabled:
                     self.ears.enabled.set()
+                elif self.s[key]:
+                    self.s[key] = False
+                    save_settings(self.s)
+                    self.mouth.say(
+                        "La escucha local está desactivada. Usa el HUD o la barra de texto."
+                    )
                 else:
                     self.ears.enabled.clear()
                     self.ears.restart.set()
@@ -1444,7 +1513,8 @@ class UltronApp:
         except Exception:
             log.exception("Could not start backend services; event polling remains active")
         threading.Thread(target=self._events, daemon=True, name="ultron-events").start()
-        threading.Thread(target=self.ears.run, daemon=True, name="ultron-ears").start()
+        if not self.ears.disabled:
+            threading.Thread(target=self.ears.run, daemon=True, name="ultron-ears").start()
         self.mouth.say("Rei está lista.")
 
     def run(self) -> None:

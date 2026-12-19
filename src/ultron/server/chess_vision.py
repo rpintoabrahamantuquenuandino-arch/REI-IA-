@@ -46,6 +46,7 @@ _MODEL = "nvidia/nemotron-3.5-super-vl-120b-a12b"
 def _stockfish_paths() -> list[Path]:
     return [
         Path(__file__).resolve().parents[3] / "bin" / "stockfish.exe",
+        Path(__file__).resolve().parents[3] / "bin" / "stockfish" / "stockfish.exe",
         Path.home() / ".openjarvis" / "bin" / "stockfish.exe",
     ]
 
